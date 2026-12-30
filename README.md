@@ -9,12 +9,24 @@ Give an MCP client access to selected Windows tools from a system-tray app. Choo
 1. Use Windows 10/11 x64. You don't need Python, admin access or an API key for local MCP clients.
 2. Upgrading? Right-click the **MCP Manager tray icon → Exit** first. Closing the dashboard leaves it running.
 3. Run the per-user installer and open **MCP Manager** from Start. Alternatively, extract the ZIP and run `MCP-Manager\MCP-Manager.exe`. Keep `_internal` alongside it. The release is unsigned. Compare `Get-FileHash .\MCP-Manager-Setup-x64.exe` with the published SHA-256 before running.
-4. Confirm **Local server online**. Click **Setup guide** for eleven steps with website buttons and shortcuts. Return to Guide to continue where you left off.
+4. Confirm **Local server online**. Click **Setup guide** for steps with website buttons and shortcuts. Return to Guide to continue where you left off.
 5. Open **Integrations**. Choose [Antigravity or another desktop client](#one-click-desktop-setup), [Gemini Web](#gemini-web) or [ChatGPT / Dot](#chatgpt--dot). Review [task approval](#task-approval) before unlocking.
 
-**සිංහල:** පරණ app එක tray එකෙන් Exit කරලා අලුත් EXE එක install කරන්න. **Setup guide** එකේ පියවර අනුව Tunnel ID සහ Runtime API key ලබාගන්න. මුලින් Overlay permission එකෙන් test කරන්න. **Settings → Task approval** එකෙන් එක් එක් AI එකට වෙනම approval ක්‍රමයක් තෝරන්න. **Approve all** දුන්නොත් Master ON වෙලා තියෙන වෙලාවට enable කළ tools නැවත අහන්නේ නැතුව ක්‍රියාත්මක වෙනවා.
+**සිංහල:** පරණ app එක tray එකෙන් Exit කරලා අලුත් EXE එක install කරන්න. OpenCode හෝ Antigravity සඳහා **Integrations → Auto connect** තෝරලා chat එකේ `pc_status` ඉල්ලන්න. Model API key එකක් හෝ tunnel එකක් අවශ්‍ය නැහැ. **Apps → Only selected apps → Scan installed apps** හරහා අවශ්‍ය app එකට **Open** සහ **Read UI** තෝරලා **Save for profile** කරන්න. Access වල **Applications** තෝරන්න. Master unlock කරන්න කලින් permissions බලන්න.
 
-**Gemini:** Antigravity එකට **Integrations → Google Antigravity → Auto connect** තෝරන්න. `gemini.google.com` සඳහා **Gemini Web → Set up** තෝරන්න. **Steps** වලින් app එකේ උපදෙස් බලන්න. **Guide ↗** එකෙන් provider ගේ website එකට යන්න. Screen දෙකක් හෝ වැඩි ගණනක් share කරන්න **Access → Screen → All displays** තෝරන්න.
+**Gemini / ChatGPT / Claude වෙබ් chat:** **Browser → Pair this PC** තෝරන්න. `chrome://extensions` හෝ `edge://extensions` වෙත ගිහින් Developer mode → Load unpacked හරහා **Copy folder path** එකෙන් ලැබෙන folder එක තෝරන්න. Chat එකේ extension එක විවෘත කරලා **Copy chat prompt** එක paste කරන්න. AI දෙන JSON එක select කරලා **Use selection → Review & run** කරන්න. ප්‍රතිඵලය බලලා chat එකට paste කරන්න.
+
+## Browser companion
+
+Use **Browser → Pair this PC** with Master locked. Copy the folder path. Open `chrome://extensions` or `edge://extensions`, enable Developer mode, choose **Load unpacked**, and select that folder. Pin the extension and click it on a chat tab. Check the connection, then **Copy chat prompt** and paste it with your request. Select one JSON response and click **Use selection**, or paste it into the panel. Test with `{"tool":"pc_status","arguments":{}}`. Check every action before **Review & run**. **Copy result** copies text or an image for manual sharing. Review clipboard history and avoid sharing secrets.
+
+The panel uses Windows native messaging, with a dedicated **Browser extension** profile and local DPAPI credential. It only imports selected text on demand. It has no automatic message sending or continuous agent loop. For multi-step tasks, use a native MCP client with a tool-capable model. Account quotas and client approvals still apply. After moving the folder or rotating the key, pair again. **Unpair** and remove the browser extension before uninstalling.
+
+## Application access
+
+Choose the AI profile, enable **Applications** and select **Apps → Only selected apps** for a restricted list. Scan or browse for a trusted executable. Select permissions and **Save for profile**. **Open** adds a launch name. **Read UI** allows window discovery, titles and visible control labels; these can contain private data. **Capture** requires Screen. **Mouse** and **Keyboard** require Mouse & keyboard. Use **Access → Displays** to select monitors. Refresh display choices after changing hardware.
+
+Rules apply to executable paths or Store app identities. Apps with separate launchers and windows can require two entries. Restore minimized windows manually. Protected windows, elevated programs and custom controls can reject capture, focus or UI Automation. Scanning is local; only approved launch names are listed to AI. With restrictions off, existing launch, close and input permissions continue by default. **Block** cannot hide an app in a desktop screenshot; enable **Only selected apps** to disable desktop capture. These rules do not sandbox programs or prevent indirect actions through other tools. Disable Browser, WhatsApp, Windows settings and other unneeded capabilities separately.
 
 ## One-click desktop setup
 
@@ -23,6 +35,7 @@ Give an MCP client access to selected Windows tools from a system-tray app. Choo
 3. Choose **Auto connect** beside Google Antigravity, Claude Desktop, Cursor, OpenCode or VS Code. Confirm the destination. The app creates the `pc-manager` entry and enables its profile. Antigravity uses the existing **Gemini** profile. **Gemini Web** has independent permissions.
 4. Existing JSON/JSONC files get a timestamped `.bak` before changes. Unrelated entries and comments are kept. Protect these files and backups: they can contain tokens. To roll back, close the client, restore its backup and disable the profile. If there was no previous file, remove only `pc-manager`.
 5. Restart your client and accept its MCP trust prompt. Select a Gemini model in Antigravity. Ask **“Call pc_status from pc-manager.”** Enable Overlay and unlock Master for a test. Run Auto connect again after moving the app or rotating its token.
+6. **Test bridge** checks local tool discovery. **Seen** records the latest authenticated client traffic, including discovery. Check `/mcps` in OpenCode V2 or MCP Servers in Antigravity. **Disconnect** removes the managed entry. **Restore backup** replaces the entire config with a selected backup. Both disable the selected profile.
 
 ## Manual desktop setup
 
@@ -39,7 +52,7 @@ Each profile is a separate bearer credential. A token gives its holder that prof
 | Claude Desktop | Settings → Developer → Edit Config (`claude_desktop_config.json`) |
 | Google Antigravity (Gemini profile) | `%USERPROFILE%\.gemini\config\mcp_config.json` |
 | Cursor | `%USERPROFILE%\.cursor\mcp.json` |
-| OpenCode | `%USERPROFILE%\.config\opencode\opencode.json` or `opencode.jsonc` under `mcp`; respects `XDG_CONFIG_HOME` |
+| OpenCode V2 | `%USERPROFILE%\.config\opencode\opencode.json` or `opencode.jsonc` under `mcp.servers`; respects `XDG_CONFIG_HOME` |
 | VS Code | `%APPDATA%\Code\User\mcp.json` under `servers` |
 | Custom | Your host’s `mcpServers` configuration, or Streamable HTTP with bearer authentication |
 
@@ -99,6 +112,9 @@ Select an **AI profile → Settings → Task approval**. The choice persists per
 | Screen | `screen_capture` shares a selected monitor or combined desktop as JPEG |
 | Mouse & keyboard | `mouse_click` uses absolute Windows coordinates; `type_text` posts a single line to the focused external control. Some apps ignore WM_CHAR |
 | Applications | `app_open` launches Notepad, Calculator, Paint, Explorer or a trusted EXE added in Settings. `app_close` requests a graceful close by exact window title |
+| Applications | `list_installed_apps`, `list_running_apps`, `focus_window`, `move_window`, `get_ui_elements` use profile permissions |
+| Applications + Screen | `capture_window` requests a JPEG of the selected window |
+| Applications + Mouse & keyboard | `click_element` invokes an enabled control by exact name; requires Read UI and Mouse |
 | Files | `text_file` reads or creates `.txt`/`.md` in **Settings → Shared text folder**. No overwrite |
 | Windows settings | `windows_settings` opens sound, display, Bluetooth or privacy |
 | Overlay / Voice | `show_overlay` displays a message for 10 seconds; `speak` uses the default Windows voice |

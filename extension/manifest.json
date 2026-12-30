@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "MCP Manager • Chat Companion",
+  "version": "3.0.0",
+  "description": "Review local actions and copy results to your existing AI chat.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAl+YbbFgVbFsnu97p/1Zim0hXsfindkfScG0IY4KYrdsuV4KwbK9uDFlAO9Nc69NXadbqWNxKJGOYc9b6t/euhXoxHJph+N93Sr/B9SAkpXN2f28ZslvuaoSMC3GSVXL6lPF57w8uDjnvrHFFHl+w0Z58oowev9Bu4ql1+HDqS+od6LB4AYd+6OfBpkHFrvPAXUbZ4ZHBq3iYRBIB2b0a9BeFrE0Hn6i+mfHUjHqxHvVxsWj1csUbu3g766nWtehsaSYpMEG4JtjGRhTsRy6pHWBnrSfL55n02ZWes2j3K+jfZXTixrJSgNvTuozll1QSrcEvNl6JDHzpZQEYL75nSQIDAQAB",
+  "permissions": ["nativeMessaging", "sidePanel", "activeTab", "scripting", "clipboardWrite"],
+  "action": {"default_title": "Open MCP Manager"},
+  "background": {"service_worker": "worker.js"},
+  "side_panel": {"default_path": "panel.html"}
+}

@@ -40,7 +40,7 @@ STEPS = [
      "Access", "Dot app permissions", "https://developers.openai.com/codex/dots/computers-and-apps"),
     ("Local clients", "Connect directly on this PC",
      "Open Integrations. Use Auto connect next to the client, check the destination and confirm. Existing files are backed up. "
-     "Enable profile and restart the client. Accept its MCP trust prompt. For Google Antigravity choose Gemini as your model. "
+     "Check Test bridge, then restart the client. In OpenCode V2 check /mcps. In Antigravity check MCP Servers. Ask your chat to call pc_status. "
      "Keep configs and backups private. Run setup again after moving the app or rotating a key.\n\n"
      "For native HTTP clients use Copy URL and Authorization: Bearer <token> with Copy token. "
      "Keep the endpoint local. Skip tunnel setup. Try step 6.",
@@ -66,6 +66,14 @@ STEPS = [
     ("Multiple displays", "Share one screen or all displays",
      "Select an AI profile and allow Screen. Under Screen & mouse scope choose All displays. This also allows clicks on other monitors if Mouse & keyboard is enabled. "
      "Read pc_status for display IDs and coordinates. Try “Call screen_capture with monitor 2” or “Capture monitor 0 for the full desktop.”\n\n"
-     "Primary only restricts captures and clicks to display 1. Keep private content off shared displays.",
+     "Use Displays to select individual monitors. Keep private content off shared displays.",
      "Access", "Full README", "https://github.com/Pasiya20020228/MCP_Manager-D4RK-#readme"),
+    ("Browser chats", "Gemini, ChatGPT or Claude without a tunnel",
+     "Browser → Pair this PC. In Chrome or Edge open the extensions page, enable Developer mode and Load unpacked with the copied folder path. Pin the companion.\n\n"
+     "Open your chat and click the extension. Copy chat prompt → paste in chat. Select one JSON response → Use selection → Review & run. Inspect results before pasting. Unpair before uninstalling.",
+     "Browser", "Full README", "https://github.com/Pasiya20020228/MCP_Manager-D4RK-#readme"),
+    ("App permissions", "Limit a profile to approved windows",
+     "Enable Applications, then Apps → Only selected apps → Scan installed apps. Search or Browse EXE. Select Open and Read UI, then Save for profile. Ask for list_running_apps.\n\n"
+     "Capture also needs Screen. Click needs Mouse and Mouse & keyboard. Full-screen captures can include blocked apps unless Only selected apps is checked. Browser, WhatsApp and Windows settings remain separate permissions.",
+     "Apps", "Full README", "https://github.com/Pasiya20020228/MCP_Manager-D4RK-#readme"),
 ]

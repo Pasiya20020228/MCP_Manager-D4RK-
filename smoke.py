@@ -3,6 +3,8 @@ import os
 import subprocess
 import tempfile
 import time
+import struct
+from integrations import probe, EXT_ORIGIN, BROWSER
 from pathlib import Path
 
 import httpx
@@ -19,6 +21,8 @@ with tempfile.TemporaryDirectory() as root:
     a = Access()
     p = a.profiles["Custom"]
     p["enabled"] = True
+    a.profiles[BROWSER]["enabled"] = True
+    (home/"browser.dat").write_bytes(win32crypt.CryptProtectData(a.profiles[BROWSER]["token"].encode(),"",None,None,None,0))
     data = json.dumps({"profiles": a.profiles, "minutes": 1, "folder": root}).encode()
     (home / "settings.dat").write_bytes(win32crypt.CryptProtectData(data, "", None, None, None, 0))
     proc = subprocess.Popen([exe, "--test-instance"], env=dict(os.environ, LOCALAPPDATA=root))
@@ -34,8 +38,8 @@ with tempfile.TemporaryDirectory() as root:
                     if time.monotonic() > end or proc.poll() is not None:
                         raise
                     time.sleep(.2)
-            assert len(response.json()["result"]["tools"]) == 14, response.text
-            print("Packaged server: 14 tools")
+            assert len(response.json()["result"]["tools"]) == 21, response.text
+            print("Packaged server: 21 tools")
             windows = []
             def collect(hwnd, _):
                 if win32process.GetWindowThreadProcessId(hwnd)[1] == proc.pid and win32gui.GetWindowText(hwnd) == "MCP Manager" and win32gui.IsWindowVisible(hwnd):
@@ -50,6 +54,22 @@ with tempfile.TemporaryDirectory() as root:
                                env=dict(os.environ,PC_MANAGER_TOKEN=p["token"]),timeout=15,check=True)
             assert "Custom" in r.stdout and "false" in r.stdout, r.stdout
             print("Tray and bundled STDIO bridge OK")
+            assert probe(bridge,p["token"],True)==21
+            assert (bridge.parent/"extension"/"manifest.json").is_file()
+            for action in ({"list":True},{"tool":"pc_status"}):
+                payload=json.dumps(action).encode()
+                raw=subprocess.run([bridge,EXT_ORIGIN,"--test-instance"],env=dict(os.environ,LOCALAPPDATA=root),
+                    input=struct.pack("<I",len(payload))+payload,capture_output=True,timeout=15,check=True).stdout
+                assert struct.unpack("<I",raw[:4])[0]==len(raw)-4
+                result=json.loads(json.loads(raw[4:])["chunk"])["result"]
+                if "list" in action:
+                    assert len(result["tools"])==21
+                else:
+                    assert not result["isError"], result
+                    state=result.get("structuredContent") or json.loads(result["content"][0]["text"])
+                    assert state["profile"]==BROWSER
+                    assert state["master"] is False
+            print("Bridge probe and native messaging OK")
     finally:
         if proc.poll() is None:
             proc.terminate()

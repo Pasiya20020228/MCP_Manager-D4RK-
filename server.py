@@ -23,10 +23,12 @@ from starlette.responses import PlainTextResponse
 from win32com.client import dynamic
 
 import audio
+import desktop
+from integrations import BROWSER
 
 CAPS = ["Browser", "WhatsApp", "Screen", "Mouse & keyboard", "Applications",
         "Files", "Windows settings", "Microphone", "System audio", "Voice", "Overlay", "Meeting notes"]
-PROFILES = ["ChatGPT / Dot", "Claude", "Gemini", "OpenCode", "Cursor", "Custom", "Gemini Web", "VS Code"]
+PROFILES = ["ChatGPT / Dot", "Claude", "Gemini", "OpenCode", "Cursor", "Custom", "Gemini Web", "VS Code", BROWSER]
 URL = "http://127.0.0.1:8765/mcp"
 
 
@@ -110,15 +112,32 @@ def create_server(access, port=8765, gateway=None):
     m = FastMCP("MCP Manager", stateless_http=True, json_response=True, port=port,
                 log_level="ERROR", max_request_body_size=262144)
 
+    def caller(ctx):
+        return access.identify(ctx.request_context.request.headers["authorization"].encode())
+
+    def screens(name):
+        return desktop.selected_screens(access, name, displays())
+
+    def apps(name):
+        profile = access.profiles[name]
+        return {key:path for key,path in {**desktop.defaults(),**access.apps}.items()
+                if desktop.allowed(profile, path, "Open")}
+
+    def verify(name, hwnd, right, area=False):
+        path = desktop.check(access.profiles[name], hwnd, right)
+        if area:
+            desktop.check_area(hwnd, screens(name), displays())
+        return path
+
     @m.tool()
     def pc_status(ctx: Context) -> dict:
         """Check this profile's available permissions."""
         name = access.identify(ctx.request_context.request.headers["authorization"].encode())
         return dict(profile=name, master=access.master,
-                    displays=(displays()[:1] if name in access.primary_only else displays())
-                    if access.allowed(name, "Screen") else [],
+                    displays=screens(name) if access.allowed(name, "Screen") else [],
+                    window_only=bool(access.profiles[name].get("selected_apps")),
                     available=[cap for cap in CAPS if access.allowed(name, cap)],
-                    custom_apps=list(access.apps) if access.allowed(name, "Applications") else [])
+                    custom_apps=list(apps(name)) if access.allowed(name, "Applications") else [])
 
     @m.tool()
     def browser_open(url: str, ctx: Context) -> str:
@@ -140,10 +159,13 @@ def create_server(access, port=8765, gateway=None):
     def screen_capture(ctx: Context, monitor: int = 1) -> Image:
         """Capture JPEG: 1 primary, 2+ other displays by pc_status ID, 0 combined desktop if allowed."""
         name = access.identify(ctx.request_context.request.headers["authorization"].encode())
+        if access.profiles[name].get("selected_apps"):
+            raise PermissionError("This profile permits capture_window only")
         items = displays()
-        if monitor < 0 or monitor > len(items) or (monitor != 1 and name in access.primary_only):
+        permitted = desktop.selected_screens(access, name, items)
+        selected = [s for s in permitted if s["id"] == monitor] if monitor else permitted
+        if not selected or (not monitor and (name in access.primary_only or len(permitted) != len(items))):
             raise ValueError("Display unavailable. Review pc_status and the profile's screen scope.")
-        selected = items if not monitor else [items[monitor-1]]
         box = bounds(selected)
         def capture(_):
             if items != displays():
@@ -158,15 +180,14 @@ def create_server(access, port=8765, gateway=None):
     def mouse_click(x: int, y: int, ctx: Context) -> str:
         """Left-click absolute Windows pixels. Add display left/top from pc_status to local coordinates."""
         name = access.identify(ctx.request_context.request.headers["authorization"].encode())
-        items = displays()
-        if name in access.primary_only:
-            items = items[:1]
+        items = screens(name)
         if not any(d["left"] <= x < d["left"]+d["width"] and d["top"] <= y < d["top"]+d["height"] for d in items):
             raise ValueError("Outside allowed displays")
         hwnd = external_window(win32gui.WindowFromPoint((x, y)))
+        path = verify(name, hwnd, "Mouse")
 
         def click(_):
-            if hwnd != win32gui.WindowFromPoint((x, y)):
+            if hwnd != win32gui.WindowFromPoint((x, y)) or verify(name, hwnd, "Mouse") != path or items != screens(name):
                 raise ValueError("Target changed")
             win32api.SetCursorPos((x, y))
             win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0)
@@ -180,9 +201,11 @@ def create_server(access, port=8765, gateway=None):
         if not text.isprintable() or len(text) > 500:
             raise ValueError("Printable text only, up to 500 characters")
         hwnd = external_window(win32gui.GetForegroundWindow())
+        name = caller(ctx)
+        path = verify(name, hwnd, "Keyboard", True)
 
         def write(valid):
-            if hwnd != win32gui.GetForegroundWindow():
+            if hwnd != win32gui.GetForegroundWindow() or verify(name, hwnd, "Keyboard", True) != path:
                 raise ValueError("Focus changed; try again")
             import ctypes
             from ctypes import wintypes as w
@@ -194,6 +217,7 @@ def create_server(access, port=8765, gateway=None):
             if not ctypes.windll.user32.GetGUIThreadInfo(0, ctypes.byref(info)):
                 raise ValueError("No focused control")
             target = external_window(info.handles[1])
+            verify(name, target, "Keyboard")
             raw = text.encode("utf-16-le")
             for i in range(0, len(raw), 2):
                 if not valid():
@@ -205,15 +229,10 @@ def create_server(access, port=8765, gateway=None):
     @m.tool()
     def app_open(name: str, ctx: Context) -> str:
         """Start notepad, calculator, paint, explorer or a custom app from pc_status."""
-        if name.lower() in access.apps:
-            path = Path(access.apps[name.lower()])
-            return access.call(ctx, "Applications", f"Launch {path}",
-                               lambda _: str(subprocess.Popen([str(path)], cwd=path.parent).pid))
-        exe = {"notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
-               "explorer": "explorer.exe"}[name.lower()]
-        folder = win32api.GetWindowsDirectory() if exe == "explorer.exe" else win32api.GetSystemDirectory()
-        return access.call(ctx, "Applications", "Open " + exe,
-                           lambda _: str(subprocess.Popen([os.path.join(folder, exe)]).pid))
+        path = apps(caller(ctx)).get(name.lower())
+        if not path:
+            raise PermissionError("Choose an approved app from list_installed_apps")
+        return access.call(ctx, "Applications", f"Launch {name} • {path}", lambda _: desktop.start(path))
 
     @m.tool()
     def app_close(window_title: str, ctx: Context) -> str:
@@ -221,12 +240,98 @@ def create_server(access, port=8765, gateway=None):
         if not window_title.strip():
             raise ValueError("Provide the window title")
         target = external_window(win32gui.FindWindow(None, window_title))
+        name = caller(ctx)
+        path = verify(name, target, "Close")
         def close(_):
-            if not win32gui.IsWindowVisible(target) or win32gui.GetWindowText(target) != window_title:
+            if (not win32gui.IsWindowVisible(target) or win32gui.GetWindowText(target) != window_title
+                    or verify(name, target, "Close") != path):
                 raise ValueError("Window changed")
             win32gui.PostMessage(target, win32con.WM_CLOSE, 0, 0)
             return "Close requested"
         return access.call(ctx, "Applications", f"Close window: {window_title}", close)
+
+    @m.tool()
+    def list_installed_apps(ctx: Context) -> list[str]:
+        """Return launch names permitted by the user, not the full PC inventory."""
+        return access.call(ctx, "Applications", "List approved apps", lambda _: sorted(apps(caller(ctx))))
+
+    @m.tool()
+    def list_running_apps(ctx: Context) -> list[dict]:
+        """Return visible windows with Read UI permission, including numeric window_id."""
+        name = caller(ctx)
+        def collect(valid):
+            result = []
+            for hwnd, path, store in desktop.windows():
+                if not valid():
+                    break
+                if not desktop.allowed(access.profiles[name], path, "Read UI", store):
+                    continue
+                try:
+                    if win32gui.IsIconic(hwnd):
+                        continue
+                    desktop.check_area(hwnd, screens(name), displays())
+                    result.append(dict(window_id=hwnd, app=Path(path).stem,
+                                       title=win32gui.GetWindowText(hwnd)[:240]))
+                except (PermissionError, win32gui.error):
+                    pass
+            return result
+        return access.call(ctx, "Applications", "Share allowed window titles", collect)
+
+    def window_work(ctx, hwnd, right, work, cap="Applications", detail=""):
+        name = caller(ctx)
+        area = right in ("Capture", "Read UI", "Mouse", "Move", "Focus")
+        if not access.allowed(name,"Applications"):
+            raise PermissionError("Enable Applications for window automation")
+        path = verify(name, hwnd, right, area)
+        pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+        def do(valid):
+            if (not valid() or not win32gui.IsWindowVisible(hwnd) or
+                    win32process.GetWindowThreadProcessId(hwnd)[1] != pid or
+                    verify(name, hwnd, right, area) != path):
+                raise PermissionError("Window changed")
+            return work(valid)
+        return access.call(ctx, cap, f"{right} • {Path(path).name} • {win32gui.GetWindowText(hwnd)}\n{detail}", do)
+
+    @m.tool()
+    def focus_window(window_id: int, ctx: Context) -> str:
+        """Focus a visible allowed window. Windows may restrict foreground changes."""
+        def focus(_):
+            win32gui.SetForegroundWindow(window_id)
+            return "Focused" if win32gui.GetForegroundWindow()==window_id else "Windows blocked focus"
+        return window_work(ctx, window_id, "Focus", focus)
+
+    @m.tool()
+    def move_window(window_id: int, monitor: int, ctx: Context) -> str:
+        """Move an allowed window to an enabled display ID."""
+        def move(_):
+            target = next((s for s in screens(caller(ctx)) if s["id"] == monitor), None)
+            if not target:
+                raise PermissionError("Display unavailable")
+            return desktop.move(window_id, target)
+        return window_work(ctx, window_id, "Move", move, detail=f"Display {monitor}")
+
+    @m.tool()
+    def capture_window(window_id: int, ctx: Context) -> Image:
+        """Capture only this permitted Windows application window as JPEG."""
+        def capture(_):
+            data = io.BytesIO()
+            ImageGrab.grab(window=window_id).convert("RGB").save(data,"JPEG",quality=78)
+            return Image(data=data.getvalue(), format="jpeg")
+        return window_work(ctx, window_id, "Capture", capture, "Screen")
+
+    @m.tool()
+    def get_ui_elements(window_id: int, ctx: Context) -> list[dict]:
+        """Read visible Windows UI Automation control labels and roles from an approved window."""
+        return window_work(ctx, window_id, "Read UI", lambda valid: desktop.element_action(window_id,valid))
+
+    @m.tool()
+    def click_element(window_id: int, name: str, ctx: Context) -> str:
+        """Invoke an enabled Windows UI control with a unique, exact accessible name."""
+        if not name.strip():
+            raise ValueError("Provide the control name")
+        verify(caller(ctx), window_id, "Read UI", True)
+        return window_work(ctx, window_id, "Mouse", lambda valid: desktop.element_action(window_id,valid,name),
+                           "Mouse & keyboard", f"Invoke {name}")
 
     @m.tool()
     def windows_settings(page: str, ctx: Context) -> str:
@@ -312,7 +417,8 @@ def create_server(access, port=8765, gateway=None):
             name = access.identify(headers.get(b"authorization", b""))
             if not name or b"origin" in headers:
                 return await PlainTextResponse("Unauthorized", 401)(scope, receive, send)
-            access.last[name] = time.time()
+            if headers.get(b"x-manager-source") != b"test":
+                access.last[name] = time.time()
         await app(scope, receive, send)
 
     target = gateway.wrap(authenticated) if gateway else authenticated

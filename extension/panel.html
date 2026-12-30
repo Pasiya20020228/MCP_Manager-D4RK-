@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>MCP Manager</title>
+<style>
+body{background:#101622;color:#dbe7f6;margin:18px;font:14px/1.5 system-ui}h2{margin:0}p{color:#a5b4cd}
+button,textarea,select{border:1px solid #41516c;color:inherit;background:#203048;border-radius:8px;padding:9px;font:inherit}
+button{cursor:pointer;margin:3px 2px}button:hover{border-color:#55d6be}button:disabled{opacity:.4}
+textarea,select,img{display:block;width:100%;box-sizing:border-box;margin:8px 0}
+textarea,pre{font:13px/1.45 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+#run{color:#101622;background:#55d6be;font-weight:bold}#status{color:#6ce3c9}pre{max-height:30vh;overflow:auto}
+</style></head><body>
+<h2>MCP Manager</h2><div id="status" role="status">Connecting locally…</div>
+<p id="site"></p>
+<button id="refresh">Check connection</button><button id="instructions">Copy chat prompt</button>
+<p>Paste the prompt into your chat. Select a JSON action in its reply, then import and check it here.</p>
+<select id="tools" aria-label="Available tools"></select>
+<textarea id="action" rows="6" aria-label="Action JSON" spellcheck="false">{"tool":"pc_status","arguments":{}}</textarea>
+<button id="read">Use selection</button><button id="run">Review &amp; run</button>
+<p>Only run actions you understand. Nothing is posted to the website automatically.</p>
+<img id="image" alt="" hidden><pre id="result"></pre>
+<button id="copy">Copy result</button><button id="clear">Clear</button>
+<script src="panel.js"></script></body></html>

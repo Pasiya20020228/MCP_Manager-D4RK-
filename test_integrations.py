@@ -18,6 +18,43 @@ import integrations as ai
 
 
 class Local(unittest.TestCase):
+    def test_v2_migration(self):
+        entry = ai.config("OpenCode","bridge.exe","fake")
+        original = '{"mcp":{"pc-manager":{"environment":{"PC_MANAGER_TOKEN":"old"}}, /* keep */ "servers":{"another":{}}}}'
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/"opencode.jsonc"
+            path.write_text(original)
+            ai.install(path,entry)
+            backup = next(path.parent.glob("*.bak"))
+            data = ai.scan(path.read_text())[0]["mcp"]
+            self.assertNotIn("pc-manager",data)
+            self.assertIn("pc-manager",data["servers"])
+            ai.install(path,entry,"remove")
+            self.assertIn("/* keep */",path.read_text())
+            self.assertEqual(ai.scan(path.read_text())[0]["mcp"]["servers"],{"another":{}})
+            ai.install(path,entry,"restore",backup)
+            self.assertEqual(path.read_text(),original)
+
+    def test_window_permissions(self):
+        import desktop
+        access = Access()
+        access.master = True
+        access.log = lambda _: None
+        profile = access.profiles["Custom"]
+        profile.update(enabled=True,auto=True,caps=["Screen","Applications"],selected_apps=True,
+                       app_rules={desktop.canonical(desktop.defaults()["notepad"]):["Open"]})
+        with TestClient(create_server(access).config.app,base_url="http://127.0.0.1:8765",
+                headers={"Authorization":"Bearer "+profile["token"],"Accept":"application/json, text/event-stream"}) as c:
+            def call(tool,**kw):
+                return c.post("/mcp",json=dict(jsonrpc="2.0",id=1,method="tools/call",
+                    params=dict(name=tool,arguments=kw))).json()["result"]
+            self.assertEqual(call("list_installed_apps")["structuredContent"]["result"],["notepad"])
+            self.assertTrue(call("screen_capture")["isError"])
+            with patch("desktop.start") as launch, patch("desktop.identity",return_value=(desktop.defaults()["notepad"],"")):
+                self.assertTrue(call("app_open",name="calculator")["isError"])
+                self.assertTrue(call("capture_window",window_id=1)["isError"])
+                launch.assert_not_called()
+
     def test_profiles(self):
         before = b'{\n// keep me\n "other":{"items":[true, "test"]},\n}'
         with tempfile.TemporaryDirectory() as folder:
@@ -49,6 +86,8 @@ class Local(unittest.TestCase):
         access.log = lambda s: None
         layout = [dict(left=0, top=0, width=100, height=100), dict(left=-120, top=0, width=120, height=80),
                   dict(left=0, top=-70, width=100, height=70)]
+        for i,d in enumerate(layout,1):
+            d.update(id=i,device=str(i))
         def capture(n):
             return client.post("/mcp", json=dict(jsonrpc="2.0", id=1, method="tools/call",
                 params={"name":"screen_capture", "arguments":{"monitor":n}})).json()["result"]
@@ -67,6 +106,10 @@ class Local(unittest.TestCase):
                 self.assertFalse(result["isError"], result)
                 self.assertEqual(Image.open(io.BytesIO(base64.b64decode(result["content"][0]["data"]))).size, size)
             self.assertTrue(capture(4)["isError"])
+            profile["devices"]=["2"]
+            self.assertTrue(capture(0)["isError"])
+            self.assertTrue(capture(1)["isError"])
+            self.assertFalse(capture(2)["isError"])
 
 
 class Gemini(unittest.TestCase):

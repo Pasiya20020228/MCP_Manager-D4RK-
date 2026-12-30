@@ -69,7 +69,7 @@ class TestManager(unittest.TestCase):
             def tool(name, **args):
                 return call("tools/call", dict(name=name, arguments=args))
             tools = call("tools/list", {})["tools"]
-            self.assertEqual(len(tools), 14)
+            self.assertEqual(len(tools), 21)
             status = tool("pc_status")
             self.assertFalse(status["isError"], status)
             self.assertFalse(json.loads(status["content"][0]["text"])["master"])
@@ -125,7 +125,7 @@ class TestManager(unittest.TestCase):
             result = subprocess.run([str(BRIDGE), "--test-instance"], input="".join(json.dumps(m)+"\n" for m in messages),
                                     text=True, capture_output=True, timeout=20,
                                     env=dict(os.environ, PC_MANAGER_TOKEN=token), check=True)
-            self.assertEqual(len(json.loads(result.stdout.splitlines()[-1])["result"]["tools"]), 14)
+            self.assertEqual(len(json.loads(result.stdout.splitlines()[-1])["result"]["tools"]), 21)
             w.enabled.click()
             self.assertEqual(httpx.post(URL, headers=headers, trust_env=False).status_code, 401)
 

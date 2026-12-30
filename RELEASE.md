@@ -1,6 +1,13 @@
-## MCP Manager 2.2.1 · Windows x64
+## MCP Manager 3.0.0 · Windows x64
 
-### Gemini Web connection fix
+### Connect your existing AI chat
+
+- **OpenCode V2 and Antigravity:** use Integrations → Auto connect, check the local bridge and ask the client to call `pc_status`. Includes config backups, disconnect and restore.
+- **Chrome / Edge:** Browser → Pair this PC → Load unpacked. Copy the chat prompt, review each JSON action and paste results manually. No model API key or public tunnel required. Account limits still apply.
+- **Apps:** scan installed, running, Start menu and Store applications or browse for an EXE. Set per-profile permissions. Enable Only selected apps to block desktop capture.
+- **21 tools:** seven additions for app discovery, window capture, focus, movement and Windows UI Automation. Use Access → Displays for individual monitor permissions.
+
+### Existing connections
 
 Start Gemini Web **once** and leave it running until **Ready** appears. Cloudflare can assign a hostname several minutes before DNS publishes it. Manager now retries the same hostname for up to 30 minutes, checking Google Public DNS, public HTTPS, the MCP authentication challenge and OAuth discovery. Copy HTTPS URL and the ten-minute pairing timer only become available after verification. Each restart creates a different address.
 
@@ -18,4 +25,4 @@ This verifies public connectivity from the PC. Google account eligibility and su
 
 Exit an older copy via its tray icon before upgrading. If you move the app, refresh any STDIO client paths. Settings are retained. Binaries are unsigned; compare `Get-FileHash` results against `SHA256SUMS.txt`.
 
-See the [setup and usage guide](https://github.com/Pasiya20020228/MCP_Manager-D4RK-#readme). Cloud access depends on account eligibility. Local tests covered config merging and backups, OAuth pairing and refresh, simulated three-monitor capture, approval modes, packaged tools, tray behavior and transcription. Live Google linking, Dot and WhatsApp calls were not tested.
+See the [setup and usage guide](https://github.com/Pasiya20020228/MCP_Manager-D4RK-#readme). Live account linking, end-to-end Chrome/Edge chat sessions, Dot and WhatsApp calls remain unverified. Windows accessibility support varies by application.

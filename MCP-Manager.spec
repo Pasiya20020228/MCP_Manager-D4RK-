@@ -9,6 +9,10 @@ datas += [('build/tunnel', 'tunnel'), ('build/whisper-LICENSE.txt', '.'),
           ('build/sherpa-onnx-whisper-tiny/*.int8.onnx','sherpa-onnx-whisper-tiny'),
           ('build/sherpa-onnx-whisper-tiny/tiny-tokens.txt','sherpa-onnx-whisper-tiny')]
 datas += copy_metadata('sherpa-onnx')
+datas += [('extension','extension')]
+from comtypes.client import GetModule
+GetModule("UIAutomationCore.dll")
+hiddenimports += collect_submodules('comtypes.gen')
 hiddenimports += collect_submodules('uvicorn')
 
 

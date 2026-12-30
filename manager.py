@@ -18,6 +18,9 @@ from PySide6.QtWidgets import (
     QGridLayout, QMessageBox, QFrame, QSpinBox, QFileDialog, QLineEdit
 )
 import audio
+import desktop
+import subprocess
+from PySide6.QtWidgets import QDialog, QListWidget, QListWidgetItem, QDialogButtonBox
 import integrations as ai
 from gemini_web import WebLink
 from guide import STEPS
@@ -26,6 +29,7 @@ from server import Access, create_server, URL, CAPS, PROFILES, displays
 HOME = Path(os.environ["LOCALAPPDATA"]) / "MCP Manager"
 FROZEN = getattr(sys, "frozen", False)
 BRIDGE = (Path(sys._MEIPASS) if FROZEN else Path(__file__).parent / "dist") / "MCP-Bridge.exe"
+EXTENSION = Path(__file__).parent / "extension"
 RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
 DOCS = "https://developers.openai.com/api/docs/guides/secure-mcp-tunnels/"
 
@@ -101,12 +105,15 @@ class Manager(QMainWindow):
     routed = Signal(str)
     transcribed = Signal(str)
     meeting_done = Signal(str)
+    inventory = Signal(object)
+    tested = Signal(str)
 
     def __init__(self, home=HOME, port=8765):
         super().__init__()
         self.setWindowTitle("MCP Manager")
         self.setWindowIcon(icon())
-        self.resize(770, 750)
+        self.resize(860, min(810, QApplication.primaryScreen().availableGeometry().height()-48))
+        self.test_instance = port == 18765
         self.home = home
         home.mkdir(parents=True, exist_ok=True)
         self.state = home / "settings.dat"
@@ -119,6 +126,9 @@ class Manager(QMainWindow):
         self.minutes.setSuffix(" min")
         obj = {}
         if self.state.exists():
+            backup = home / "settings.pre-3.0.0.dat"
+            if not backup.exists():
+                backup.write_bytes(self.state.read_bytes())
             obj = json.loads(win32crypt.CryptUnprotectData(self.state.read_bytes(), None, None, None, 0)[1])
             a.profiles.update(obj["profiles"])
             a.apps = obj.get("apps", {})
@@ -186,15 +196,17 @@ class Manager(QMainWindow):
             grid.addWidget(c, i // 2, i % 2)
         access.addLayout(grid)
         self.scope = QComboBox()
-        self.scope.addItems(["Primary only", "All displays"])
-        self.scope.activated.connect(self.changed)
+        self.scope.addItems(["Primary only", "All displays", "Choose displays…"])
+        self.scope.activated.connect(self.set_scope)
         self.monitors = label("")
-        row(access, label("Screen & mouse scope", "status"), self.scope, self.monitors, None)
+        row(access, label("Screen & mouse scope", "status"), self.scope, self.monitors, None, button("Displays", self.pick_displays))
         access.addWidget(label("Ask for monitor 1, 2, 3… or monitor 0 for one combined desktop image."))
         access.addStretch()
         access.addWidget(label("Change task approval in Settings. Mouse, typing and browser actions can affect other apps, even when their own tools are off."))
         self.setup_page()
         self.integration_page()
+        self.app_page()
+        self.browser_page()
         self.tid.setText(obj.get("tunnel_id", ""))
         self.runtime_key.setText(obj.get("runtime_key", ""))
         self.remember.setChecked(bool(self.runtime_key.text()))
@@ -309,7 +321,7 @@ class Manager(QMainWindow):
     def integration_page(self):
         v = self.page("Integrations")
         self.ai_tab = self.tabs.count()-1
-        row(v, label("One-click AI integration", "title"), None, button("Scan again", self.scan_clients))
+        row(v, label("AI integrations", "title"), None, button("Scan again", self.scan_clients))
         grid = QGridLayout()
         self.scan_labels = {}
         clients = [("Gemini", "Google Antigravity", ai.LOCAL["Gemini"][1]),
@@ -324,7 +336,12 @@ class Manager(QMainWindow):
             grid.addWidget(button("Steps", lambda n=name: self.ai_steps(n)), i, 3)
             grid.addWidget(button("Guide ↗", lambda u=url: self.external(u)), i, 4)
         v.addLayout(grid)
-        v.addWidget(label("Auto connect writes the user config and backs up existing settings. Restart your client, trust the entry and test pc_status. Cloud apps require account confirmation."))
+        self.test_btn = button("Test bridge", self.test_bridge)
+        self.tested.connect(self.probe_result)
+        self.probe_info = label("Select a profile above to test, disconnect or restore. Web chats: see the Browser tab.")
+        row(v, self.test_btn, button("Disconnect", lambda:self.manage_client("remove")),
+            button("Restore backup", lambda:self.manage_client("restore")), button("Browser chats", lambda:self.tabs.setCurrentIndex(self.browser_tab)))
+        v.addWidget(self.probe_info)
         v.addStretch()
         self.scan_clients()
 
@@ -345,12 +362,65 @@ class Manager(QMainWindow):
                     text = path.read_text(encoding="utf-8-sig")
                     data = ai.scan(text)[0] if text.strip() else {}
                     expected = ai.config(name, BRIDGE, self.a.profiles[name]["token"])
-                    group = next(iter(expected))
-                    entry = data.get(group, {}).get("pc-manager")
-                    result = "Configured" if entry == expected[group]["pc-manager"] else "Update available" if entry else "Config found"
+                    keys = ai.server_path(expected)
+                    entry = ai.pick(data, keys)
+                    old = name=="OpenCode" and ai.pick(data,("mcp","pc-manager"))
+                    result = "Configured" if entry == ai.pick(expected,keys) else "Update available" if entry or old else "Config found"
                 except (ValueError, OSError, AttributeError, RecursionError):
                     result = "Review file"
             state.setText(result)
+            state.setProperty("baseline",result)
+
+    def manage_client(self, action):
+        name = self.profiles.currentText()
+        if name not in ai.LOCAL:
+            if action == "remove":
+                self.enabled.setChecked(False)
+                self.changed()
+                self.probe_info.setText("Profile disabled. Remove the linked app in your provider account if needed.")
+            else:
+                self.probe_info.setText("Select a local desktop client first.")
+            return
+        path = ai.paths()[name]
+        backup = None
+        if action == "restore":
+            selected, _ = QFileDialog.getOpenFileName(self, "Restore configuration", str(path.parent), f"Backups ({path.name}.*.bak)")
+            if not selected:
+                return
+            backup = Path(selected)
+        text = f"Restore the whole file from {backup.name}? This replaces later edits." if backup else "Remove the pc-manager entry?"
+        if QMessageBox.question(self, name, text+f"\n{path}\nThe profile will be disabled.", QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
+            return
+        try:
+            result = ai.install(path,ai.config(name,BRIDGE,self.profile()["token"]),action,backup)
+        except (ValueError,TypeError,RecursionError,OSError) as error:
+            return QMessageBox.warning(self,"Configuration unchanged",str(error))
+        self.enabled.setChecked(False)
+        self.changed()
+        self.scan_clients()
+        self.probe_info.setText(result+" • profile disabled")
+
+    def test_bridge(self):
+        name = self.profiles.currentText()
+        token = self.profile()["token"]
+        if not self.profile()["enabled"] or not self.server.started:
+            self.probe_info.setText("Enable the selected profile and check server status.")
+            return
+        self.test_btn.setEnabled(False)
+        self.probe_info.setText("Checking the local bridge…")
+        def run():
+            try:
+                count = ai.probe(BRIDGE,token,self.test_instance)
+                status = f"{name}: local bridge OK • {count} tools. Ask the client to call pc_status to confirm."
+            except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError):
+                status = f"{name}: bridge failed. Check the profile, key and executable."
+            self.tested.emit(status)
+        threading.Thread(target=run,daemon=True).start()
+
+    def probe_result(self,status):
+        self.test_btn.setEnabled(True)
+        self.probe_info.setText(status)
+        self.a.log(status)
 
     def connect_ai(self, name):
         self.profiles.setCurrentText(name)
@@ -361,7 +431,7 @@ class Manager(QMainWindow):
         answer = QMessageBox.question(self, "Connect " + ai.LOCAL[name][0],
             f"Add or update pc-manager here?\n{path}\n\nThis saves the profile token in the client's local config. "
             "Existing files get a .bak copy alongside them. This also enables this profile with its saved permissions. "
-            "If Master is on, access becomes active immediately. Restart the client after setup.",
+            "If Master is on, access becomes active immediately.",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if answer != QMessageBox.Yes:
             return
@@ -375,7 +445,197 @@ class Manager(QMainWindow):
         self.changed()
         self.scan_clients()
         self.a.log(f"{name} · local configuration saved")
-        QMessageBox.information(self, "Configuration ready", f"{result}\n\nProfile enabled. Restart the client and ask it to call pc_status. Master can stay locked for this test.")
+        hint = "Check /mcps in OpenCode V2. Restart if needed." if name=="OpenCode" else "Restart the client and accept its MCP trust prompt."
+        self.test_bridge()
+        QMessageBox.information(self, "Configuration ready", f"{result}\n\nProfile enabled. {hint} Ask it to call pc_status. Master can stay locked for this test.")
+
+    def browser_page(self):
+        v = self.page("Browser")
+        self.browser_tab = self.tabs.count()-1
+        v.addWidget(label("Chat companion  /  Chrome & Edge", "title"))
+        v.addWidget(label("Use your current AI chat account without a model API key or public tunnel. This panel requires your review for every action. No automatic sending or background page reading."))
+        v.addWidget(label("1   Pair the local browser host", "status"))
+        row(v, button("Pair this PC", lambda:self.pair(True),"go"), button("Unpair",lambda:self.pair(False)),None)
+        self.pair_info = label("Host registered • check panel" if (self.home/"browser.dat").exists() else "Not paired")
+        v.addWidget(self.pair_info)
+        v.addWidget(label("2   Visit chrome://extensions or edge://extensions. Enable Developer mode → Load unpacked. Choose the extension folder shown below. Pin MCP Manager."))
+        row(v, button("Open folder",lambda:QDesktopServices.openUrl(QUrl.fromLocalFile(str(EXTENSION)))),
+            button("Copy folder path",lambda:self.copy(str(EXTENSION))),None)
+        v.addWidget(label("3   Open your AI website, click the extension and copy its chat prompt. Select one JSON reply → Use selection → Review & run. Review the result before pasting into chat."))
+        row(v,button("Gemini ↗",lambda:self.external("https://gemini.google.com/")),
+            button("ChatGPT ↗",lambda:self.external("https://chatgpt.com/")),button("Claude ↗",lambda:self.external("https://claude.ai/")),None)
+        v.addStretch()
+
+    def pair(self, enable):
+        self.profiles.setCurrentText(ai.BROWSER)
+        if enable and QMessageBox.question(self,"Connect browser companion?",
+                "Register MCP Manager for Chrome and Edge on this Windows account and enable the Browser extension profile? Only load the extension shipped with this app.",
+                QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
+            return
+        if self.test_instance:
+            return
+        try:
+            ai.pair_browser(self.home,BRIDGE,self.profile()["token"] if enable else None)
+        except (ValueError,OSError) as e:
+            return QMessageBox.warning(self,"Browser host",str(e))
+        self.enabled.setChecked(enable)
+        if not enable:
+            self.profile()["token"] = secrets.token_urlsafe(32)
+        self.changed()
+        self.pair_info.setText("Registered • open the extension to check" if enable else "Unpaired")
+
+    def set_scope(self, index):
+        if index == 2:
+            return self.pick_displays()
+        self.profile().pop("devices",None)
+        self.changed()
+
+    def pick_displays(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Displays • "+self.profiles.currentText())
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(label("Allow capture and clicks on these displays. A combined screenshot needs all displays."))
+        items = displays()
+        allowed = desktop.selected_screens(self.a,self.profiles.currentText(),items)
+        boxes = {}
+        for d in items:
+            box = QCheckBox(f"Display {d['id']}   •   {d['width']} × {d['height']}   •   {d['device']}")
+            box.setChecked(d in allowed)
+            layout.addWidget(box)
+            boxes[d["device"]] = box
+        buttons = QDialogButtonBox(QDialogButtonBox.Save|QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec()==QDialog.Accepted:
+            self.profile()["devices"] = [key for key,c in boxes.items() if c.isChecked()]
+            self.scope.setCurrentIndex(2)
+            self.changed()
+        else:
+            self.load()
+
+    def app_page(self):
+        v = self.page("Apps")
+        self.catalog = {}
+        self.inventory.connect(self.inventory_ready)
+        self.scan_btn = button("Scan installed apps",self.scan_apps,"go")
+        row(v,label("Application access","title"),None,self.scan_btn,button("Browse EXE",self.add_app))
+        self.restrict = QCheckBox("Only selected apps • block whole-screen captures")
+        self.restrict.clicked.connect(self.restrict_apps)
+        v.addWidget(self.restrict)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search installed, running, Store or portable apps")
+        self.search.textChanged.connect(self.fill_apps)
+        self.sources_filter = QComboBox()
+        self.sources_filter.addItems(["All sources","Added","Installed","Running","Store","Start menu","Portable"])
+        self.sources_filter.currentIndexChanged.connect(self.fill_apps)
+        row(v,self.search,self.sources_filter)
+        self.apps_list = QListWidget()
+        self.apps_list.currentItemChanged.connect(self.load_rule)
+        v.addWidget(self.apps_list,1)
+        self.target_name = label("Select an app", "status")
+        self.target_name.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        v.addWidget(self.target_name)
+        grid = QGridLayout()
+        self.rights = {}
+        for i, right in enumerate(desktop.RIGHTS):
+            self.rights[right] = QCheckBox(right)
+            grid.addWidget(self.rights[right],i//4,i%4)
+        v.addLayout(grid)
+        row(v,button("Save for profile",self.save_rule,"go"),button("Block",lambda:self.save_rule(True)),
+            button("Reset rule",self.reset_rule),None)
+        v.addWidget(label("Enable the matching Access permissions too. Use Read UI to find window IDs. Apps run with your Windows account. Full-screen images can show other apps unless you restrict capture to windows."))
+
+    def restrict_apps(self):
+        self.profile()["selected_apps"] = self.restrict.isChecked()
+        self.a.epoch += 1
+        self.save()
+        self.fill_apps()
+
+    def scan_apps(self):
+        self.scan_btn.setEnabled(False)
+        self.scan_btn.setText("Scanning…")
+        def run():
+            try:
+                self.inventory.emit(desktop.discover())
+            except Exception as e:
+                self.inventory.emit(str(e))
+        threading.Thread(target=run,daemon=True).start()
+
+    def inventory_ready(self, items):
+        self.scan_btn.setEnabled(True)
+        self.scan_btn.setText("Scan installed apps")
+        if isinstance(items,str):
+            return QMessageBox.warning(self,"Scan failed",items)
+        self.catalog = {k:v for k,v in self.catalog.items() if v[2]=="Portable"}
+        self.catalog.update({desktop.canonical(p):(n,p,s) for n,p,s in items})
+        self.fill_apps()
+
+    def fill_apps(self):
+        target = self.apps_list.currentItem()
+        chosen = target.data(Qt.UserRole)[1] if target else None
+        self.apps_list.clear()
+        entries = dict(self.catalog)
+        for key,path in {**desktop.defaults(),**self.a.apps}.items():
+            entries[desktop.canonical(path)] = (key,path,"Added")
+        for key in self.profile().get("app_rules",{}):
+            entries.setdefault(key,(Path(key).stem,key,"Added"))
+        for key,(name,path,source) in sorted(entries.items(),key=lambda kv:kv[1][0].casefold()):
+            if self.search.text().lower() not in (name+" "+path).lower():
+                continue
+            if self.sources_filter.currentIndex() and self.sources_filter.currentText()!=source:
+                continue
+            rule = self.profile().get("app_rules",{}).get(key)
+            state = ("Default" if not self.restrict.isChecked() else "Blocked") if rule is None else ("Allowed" if rule else "Blocked")
+            item = QListWidgetItem(f"{name}    ·    {source}    ·    {state}")
+            item.setData(Qt.UserRole,(name,path))
+            item.setToolTip(path)
+            self.apps_list.addItem(item)
+            if path == chosen:
+                self.apps_list.setCurrentItem(item)
+        if not self.apps_list.currentItem():
+            self.apps_list.setCurrentRow(0)
+
+    def load_rule(self, item, old=None):
+        if not item:
+            self.target_name.setText("Select an application")
+            return
+        name,path=item.data(Qt.UserRole)
+        self.target_name.setText(path)
+        rights=self.profile().get("app_rules",{}).get(desktop.canonical(path))
+        if rights is None:
+            rights=[r for r in desktop.RIGHTS if desktop.allowed(self.profile(),path,r)]
+        for key,box in self.rights.items():
+            box.setChecked(key in rights)
+
+    def save_rule(self,block=False):
+        item=self.apps_list.currentItem()
+        if not item:
+            return
+        name,path=item.data(Qt.UserRole)
+        rights=[] if block else [right for right,box in self.rights.items() if box.isChecked()]
+        if "Open" in rights and path not in {**desktop.defaults(),**self.a.apps}.values():
+            key = name.lower()
+            if key in {**desktop.defaults(),**self.a.apps}:
+                key += " "+secrets.token_hex(2)
+            self.a.apps[key]=path
+            self.custom.addItem(key)
+            for p in self.a.profiles.values():
+                if p is not self.profile():
+                    p.setdefault("app_rules",{}).setdefault(desktop.canonical(path),[])
+        self.profile().setdefault("app_rules",{})[desktop.canonical(path)] = rights
+        self.a.epoch += 1
+        self.save()
+        self.a.log(f"{self.profiles.currentText()} · app permissions updated")
+        self.fill_apps()
+
+    def reset_rule(self):
+        item=self.apps_list.currentItem()
+        if item:
+            self.profile().get("app_rules",{}).pop(desktop.canonical(item.data(Qt.UserRole)[1]),None)
+            self.a.epoch += 1
+            self.save()
+            self.fill_apps()
 
     def toggle_web(self):
         if self.web_link:
@@ -677,18 +937,27 @@ class Manager(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(self, "Choose a trusted application", "", "Programs (*.exe)")
         if path and Path(path).suffix.lower() == ".exe":
             name = Path(path).stem.lower()
-            self.a.epoch += 1
-            self.a.apps[name] = path
-            self.custom.clear()
-            self.custom.addItems(self.a.apps)
-            self.custom.setCurrentText(name)
-            self.save()
+            self.catalog[desktop.canonical(path)] = (name,path,"Portable")
+            self.sources_filter.setCurrentIndex(0)
+            self.search.setText(name)
+            self.fill_apps()
+            self.tabs.setCurrentIndex(self.tabs.indexOf(self.apps_list.parentWidget()))
+            for i in range(self.apps_list.count()):
+                item=self.apps_list.item(i)
+                if desktop.canonical(item.data(Qt.UserRole)[1])==desktop.canonical(path):
+                    self.apps_list.setCurrentItem(item)
+                    break
+            else:
+                return
+            self.rights["Open"].setChecked(True)
+            self.target_name.setText(path+"   •   Review permissions and click Save for profile")
 
     def remove_app(self):
         self.a.epoch += 1
         self.a.apps.pop(self.custom.currentText(), None)
         self.custom.removeItem(self.custom.currentIndex())
         self.save()
+        self.fill_apps()
 
     def save(self):
         obj = dict(profiles={k: dict(p, full=False) for k, p in self.a.profiles.items()},
@@ -708,8 +977,11 @@ class Manager(QMainWindow):
         self.mode_badge.setText(self.approval_mode.currentText())
         self.mode_badge.setStyleSheet("color:#ffbf78" if p.get("auto") else "")
         self.enabled.setChecked(p["enabled"])
-        self.scope.setCurrentIndex(int(bool(p.get("all_displays"))))
-        self.monitors.setText(f"{len(displays())} displays detected")
+        self.scope.setCurrentIndex(2 if "devices" in p else int(bool(p.get("all_displays"))))
+        items = displays()
+        self.monitors.setText(f"{len(desktop.selected_screens(self.a,self.profiles.currentText(),items))} / {len(items)} allowed")
+        self.restrict.setChecked(bool(p.get("selected_apps")))
+        self.fill_apps()
         self.full.setChecked(p["full"])
         for cap, c in self.checks.items():
             c.setChecked(p["full"] or cap in p["caps"])
@@ -725,7 +997,8 @@ class Manager(QMainWindow):
             ai.WEB: "Enable this profile, then start a temporary Cloudflare link. Use the HTTPS address below in Gemini Web. Localhost works only on your PC.",
             "VS Code": "Use Integrations → Auto connect or merge into %APPDATA%\\Code\\User\\mcp.json. Trust pc-manager in VS Code.",
             "Cursor": "Merge the config into %USERPROFILE%\\.cursor\\mcp.json and enable pc-manager.",
-            "OpenCode": "Merge the local MCP entry into your opencode.json and restart the client.",
+            "OpenCode": "Use Integrations → Auto connect. V2 uses mcp.servers. Check /mcps and restart if needed.",
+            ai.BROWSER: "See Browser → Pair this PC and load the unpacked extension. Only the actions you review are run.",
         }.get(name, "Add the STDIO config in your MCP host or use the local Streamable HTTP URL and token."))
 
     def changed(self):
@@ -771,6 +1044,8 @@ class Manager(QMainWindow):
         if QMessageBox.question(self, "Replace token?", "Existing configurations for this profile will stop working.") == QMessageBox.Yes:
             self.a.epoch += 1
             self.profile()["token"] = secrets.token_urlsafe(32)
+            if self.profiles.currentText() == ai.BROWSER:
+                self.pair_info.setText("Key changed • pair this PC again")
             if self.profiles.currentIndex() == 0:
                 self.tunnel.kill()
             self.save()
@@ -924,6 +1199,12 @@ class Manager(QMainWindow):
 
     def tick(self):
         self.web_tick()
+        for name, widget in self.scan_labels.items():
+            last = self.a.last.get(name)
+            if last and self.a.profiles[name]["enabled"]:
+                widget.setText("Seen " + time.strftime("%H:%M:%S",time.localtime(last)))
+            elif widget.property("baseline"):
+                widget.setText(widget.property("baseline"))
         up = self.thread.is_alive() and self.server.started
         self.master.setEnabled(up)
         left = int(self.deadline - time.monotonic())

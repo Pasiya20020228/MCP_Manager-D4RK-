@@ -4,6 +4,7 @@ import secrets
 import socket
 import threading
 import time
+import httpx
 
 from mcp.server.auth.provider import (
     AccessToken, AuthorizationCode, AuthorizeError, RefreshToken,
@@ -20,6 +21,43 @@ from integrations import WEB
 
 CALLBACK = re.compile(r"https://oauth-redirect(?:-sandbox|-test)?\.googleusercontent\.com/[ra]/[A-Za-z0-9_.~-]+")
 PUBLIC_URL = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+
+
+def check_public(client, base):
+    """Return a retry reason, or an empty string after public MCP discovery works."""
+    if not PUBLIC_URL.fullmatch(base):
+        raise ValueError("Invalid HTTPS tunnel")
+    host = base[8:]
+    try:
+        dns = client.get("https://dns.google/resolve", params={"name": host, "type": "A"})
+        if dns.status_code == 200 and dns.json().get("Status") == 3:
+            return "Waiting for Cloudflare DNS"
+    except (httpx.HTTPError, ValueError, AttributeError):
+        # DNS-over-HTTPS can be blocked; the HTTPS checks still require working DNS.
+        pass
+    try:
+        challenge = client.post(base + "/mcp", headers={"Accept": "application/json, text/event-stream"},
+            json={"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{
+                "protocolVersion":"2025-06-18", "capabilities":{},
+                "clientInfo":{"name":"MCP Manager readiness", "version":"1"}}})
+        discovery = base + "/.well-known/oauth-protected-resource/mcp"
+        if challenge.status_code != 401:
+            return f"Waiting for MCP endpoint (HTTP {challenge.status_code})"
+        if discovery not in challenge.headers.get("www-authenticate", ""):
+            return "Checking OAuth challenge"
+        resource = client.get(discovery)
+        if resource.status_code != 200 or resource.json().get("resource") != base + "/mcp":
+            return "Checking MCP discovery"
+        metadata = client.get(base + "/.well-known/oauth-authorization-server")
+        if metadata.status_code != 200 or metadata.json().get("authorization_endpoint") != base + "/authorize":
+            return "Checking OAuth discovery"
+    except httpx.ConnectError as exc:
+        if "getaddrinfo" in str(exc).lower() or "name resolution" in str(exc).lower():
+            return "Waiting for local DNS"
+        return "Waiting for HTTPS connection"
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return "Waiting for HTTPS response"
+    return ""
 
 
 class Gateway:
@@ -167,6 +205,9 @@ class WebLink:
         self.port = self.socket.getsockname()[1]
         self.gateway = self.server = None
         self.buffer = ""
+        self.cancel = threading.Event()
+        self.ready = False
+        self.reason = "Verifying public HTTPS"
 
     def start(self, text, access):
         from server import create_server
@@ -176,10 +217,26 @@ class WebLink:
         match = PUBLIC_URL.search(self.buffer)
         if match:
             self.gateway = Gateway(match.group(), access)
+            self.gateway.pair_until = 0
             self.server = create_server(access, self.port, self.gateway)
             threading.Thread(target=self.server.run, kwargs={"sockets": [self.socket]}, daemon=True).start()
+            threading.Thread(target=self.verify, daemon=True).start()
+
+    def verify(self):
+        with httpx.Client(timeout=6, trust_env=False, follow_redirects=False) as client:
+            delay = 5
+            while not self.cancel.is_set():
+                if self.server.started:
+                    self.reason = check_public(client, self.gateway.base)
+                    if not self.reason and not self.cancel.is_set():
+                        self.gateway.pair_until = time.time() + 600
+                        self.ready = True
+                        return
+                self.cancel.wait(delay)
+                delay = min(30, delay + 5)
 
     def close(self):
+        self.cancel.set()
         if self.gateway:
             self.gateway.closed = True
             self.server.should_exit = True

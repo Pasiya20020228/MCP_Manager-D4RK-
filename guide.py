@@ -58,7 +58,7 @@ STEPS = [
      "Save TXT before closing. Check the README for two-way routing examples.",
      "Audio", "VB-Audio cables", "https://vb-audio.com/Cable/VirtualCables.htm"),
     ("Gemini Web", "Add a custom app at gemini.google.com",
-     "Select Gemini Web → Enable profile. On Connect, start Gemini Web. Copy HTTPS URL and open Gemini Apps → Custom apps → Add. "
+     "Select Gemini Web → Enable profile. Start Gemini Web once. Wait for Ready without restarting, even if DNS takes several minutes. Copy HTTPS URL and open Gemini Apps → Custom apps → Add. "
      "Google may require an eligible account and History on.\n\n"
      "Paste the URL, then start linking. Verify the pairing page matches your temporary hostname. Paste Copy pairing code there within 10 minutes. "
      "Select the app with @ in Gemini and try pc_status. Start a new link and add its new URL after a restart.",

@@ -21,7 +21,7 @@ Section
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$SMPROGRAMS\MCP Manager.lnk" "$INSTDIR\MCP-Manager.exe"
   WriteRegStr HKCU "${REGKEY}" "DisplayName" "MCP Manager"
-  WriteRegStr HKCU "${REGKEY}" "DisplayVersion" "2.2.0"
+  WriteRegStr HKCU "${REGKEY}" "DisplayVersion" "2.2.1"
   WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "$INSTDIR\MCP-Manager.exe"
   WriteRegStr HKCU "${REGKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
 SectionEnd

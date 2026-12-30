@@ -4,6 +4,8 @@ import io
 import secrets
 import tempfile
 import unittest
+import httpx
+import time
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -11,7 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 from PIL import Image
 from starlette.testclient import TestClient
 from server import Access, create_server
-from gemini_web import Gateway
+from gemini_web import Gateway, WebLink, check_public
 import integrations as ai
 
 
@@ -68,6 +70,40 @@ class Local(unittest.TestCase):
 
 
 class Gemini(unittest.TestCase):
+    def test_public_readiness(self):
+        base = "https://test-local.trycloudflare.com"
+        access = Access()
+        access.profiles[ai.WEB]["enabled"] = True
+        gateway = Gateway(base, access)
+        app = create_server(access, gateway=gateway).config.app
+        with TestClient(app, base_url=base, follow_redirects=False) as local:
+            dns = [3, 0, 0]
+            def dispatch(request):
+                if request.url.host == "dns.google":
+                    return httpx.Response(200, json={"Status":dns.pop(0)})
+                if len(dns) == 1:
+                    return httpx.Response(530)
+                self.assertNotIn("Authorization", request.headers)
+                return local.request(request.method, str(request.url), content=request.content, headers=request.headers)
+            with httpx.Client(transport=httpx.MockTransport(dispatch)) as c:
+                self.assertIn("DNS", check_public(c, base))
+                self.assertIn("530", check_public(c, base))
+                self.assertEqual(check_public(c, base), "")
+        link = WebLink()
+        try:
+            link.gateway = gateway
+            link.gateway.pair_until = 0
+            link.server = type("Server", (), {"started":True})()
+            with patch("gemini_web.check_public", side_effect=["Waiting for DNS",""]) as probe, \
+                    patch.object(link.cancel, "wait", return_value=False):
+                link.verify()
+                self.assertEqual(probe.call_count, 2)
+                self.assertTrue(link.ready)
+                self.assertGreater(gateway.pair_until, time.time()+590)
+        finally:
+            link.close()
+            link.socket.close()
+
     def test_pairing(self):
         access = Access()
         access.profiles[ai.WEB]["enabled"] = True

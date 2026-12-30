@@ -386,7 +386,7 @@ class Manager(QMainWindow):
         if QMessageBox.question(self, "Open temporary Gemini Web link?",
                 "Start an internet-facing OAuth endpoint via Cloudflare Quick Tunnel for testing? "
                 "Google and Cloudflare handle traffic. Only pair your own account. The temporary URL changes on restart. "
-                "Pair within 10 minutes. Stop all closes access.", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                "Manager checks Google DNS and public HTTPS before showing the URL. Pair within 10 minutes of Ready. Stop all closes access.", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         try:
             self.web_link = WebLink()
@@ -435,21 +435,26 @@ class Manager(QMainWindow):
         gateway = link.gateway if link else None
         self.web_btn.setText("Stop Gemini Web" if link else "Start Gemini Web")
         self.web_btn.setEnabled(bool(link) or self.web_client.state() == QProcess.NotRunning)
-        ready = bool(gateway and link.server.started)
+        ready = bool(gateway and link.ready)
+        if gateway and not ready:
+            elapsed = int(time.monotonic() - self.web_started)
+            self.web_status.setText(f"{link.reason or 'Checking'} • {elapsed//60}:{elapsed%60:02d} • Auto retry, keep open")
         self.copy_url.setEnabled(ready)
         self.copy_pin.setEnabled(bool(ready and gateway.pin))
         if ready:
             if self.web_url.text() != gateway.resource:
                 self.web_url.setText(gateway.resource)
             if gateway.pin:
-                self.web_status.setText(f"Pair within {max(0, int(gateway.pair_until-time.time()))} s")
+                self.web_status.setText(f"Ready • Pair within {max(0, int(gateway.pair_until-time.time()))} s")
             else:
                 self.web_status.setText("Paired • test pc_status in Gemini" if gateway.bearer else "Completing sign-in…")
-        if link and ((not ready and time.monotonic()-self.web_started > 60) or
-                     (gateway and (time.time() >= gateway.session_until or
-                                   (not gateway.bearer and time.time() >= gateway.pair_until)))):
+        if link and ((not gateway and time.monotonic()-self.web_started > 90) or
+                     (gateway and not ready and time.monotonic()-self.web_started > 1800) or
+                     (ready and (time.time() >= gateway.session_until or
+                                    (not gateway.bearer and time.time() >= gateway.pair_until)))):
+            reason = link.reason if gateway and not ready else ""
             self.stop_web()
-            self.web_status.setText("Link expired or timed out. Start again.")
+            self.web_status.setText(f"{reason} • Timed out after 30 min" if reason else "Link expired or timed out. Start again.")
 
     def audio_page(self):
         v = self.page("Audio")

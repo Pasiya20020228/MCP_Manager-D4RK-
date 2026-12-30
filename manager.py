@@ -1,0 +1,826 @@
+import ctypes
+import json
+import os
+import secrets
+import meeting
+import sys
+import threading
+import time
+import winreg
+from pathlib import Path
+
+import win32crypt
+from PySide6.QtCore import Qt, Signal, QTimer, QProcess, QProcessEnvironment, QUrl
+from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor, QPen, QDesktopServices
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QSystemTrayIcon, QMenu, QWidget, QLabel, QPushButton,
+    QComboBox, QCheckBox, QTabWidget, QPlainTextEdit, QVBoxLayout, QHBoxLayout,
+    QGridLayout, QMessageBox, QFrame, QSpinBox, QFileDialog, QLineEdit
+)
+import audio
+from guide import STEPS
+from server import Access, create_server, URL, CAPS, PROFILES
+
+HOME = Path(os.environ["LOCALAPPDATA"]) / "MCP Manager"
+FROZEN = getattr(sys, "frozen", False)
+BRIDGE = (Path(sys._MEIPASS) if FROZEN else Path(__file__).parent / "dist") / "MCP-Bridge.exe"
+RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
+DOCS = "https://developers.openai.com/api/docs/guides/secure-mcp-tunnels/"
+
+STYLE = """
+QWidget {background:#101622;color:#e6edf8;font:10pt 'Segoe UI'}
+QLabel {background:transparent}
+QLabel#title {font:700 18pt 'Segoe UI'}
+QLabel#muted {color:#a5b4cd}
+QLabel#status {color:#56dfc6;font-weight:600}
+QFrame#panel {background:#192335;border:1px solid #2c3b51;border-radius:12px}
+QTabWidget::pane {border:none}
+QTabBar::tab {padding:10px 12px;color:#9eacc4;border-bottom:2px solid #293648}
+QTabBar::tab:selected {color:#66e6ce;border-color:#51d7bd}
+QPushButton,QComboBox,QSpinBox,QLineEdit,QPlainTextEdit {background:#202e44;padding:7px 11px;border:1px solid #344763;border-radius:7px}
+QPushButton:hover {background:#304563}
+QPushButton#stop {background:#492536;color:#ffb7c0;border-color:#7e3649;font-weight:600}
+QPushButton#go {background:#55d6be;color:#101622;font-weight:600}
+QCheckBox {spacing:10px;padding:6px;background:transparent}
+QCheckBox::indicator {width:16px;height:16px;border:1px solid #546681;background:#101622;border-radius:5px}
+QCheckBox::indicator:checked {background:#56dfc6;border:2px solid #328775;width:14px;height:14px}
+QWidget:disabled {color:#8392aa}
+QMenu::item {padding:8px 24px}
+QMenu::item:selected {background:#304563}
+"""
+
+
+def icon():
+    pix = QPixmap(64, 64)
+    pix.fill(Qt.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setBrush(QColor("#55d6be"))
+    p.setPen(Qt.NoPen)
+    p.drawRoundedRect(2, 2, 60, 60, 16, 16)
+    p.setPen(QPen(QColor("#101622"), 6, Qt.SolidLine, Qt.RoundCap))
+    for x, y in [(17, 19), (32, 43), (47, 19)]:
+        p.drawLine(x, y, x, 45 if y == 19 else 42)
+        p.drawLine(x, y, 32, 43)
+    p.end()
+    return QIcon(pix)
+
+
+def label(text, style="muted"):
+    w = QLabel(text)
+    w.setObjectName(style)
+    w.setWordWrap(True)
+    w.setTextFormat(Qt.PlainText)
+    return w
+
+
+def button(text, fn, style=""):
+    w = QPushButton(text)
+    w.setObjectName(style)
+    w.clicked.connect(lambda: fn())
+    return w
+
+
+def row(layout, *items):
+    h = QHBoxLayout()
+    for w in items:
+        if w is None:
+            h.addStretch()
+        else:
+            h.addWidget(w)
+    layout.addLayout(h)
+
+
+class Manager(QMainWindow):
+    event_log = Signal(str)
+    approval = Signal(object)
+    notice = Signal(str)
+    recording = Signal(bool)
+    routed = Signal(str)
+    transcribed = Signal(str)
+    meeting_done = Signal(str)
+
+    def __init__(self, home=HOME, port=8765):
+        super().__init__()
+        self.setWindowTitle("MCP Manager")
+        self.setWindowIcon(icon())
+        self.resize(710, 730)
+        self.home = home
+        home.mkdir(parents=True, exist_ok=True)
+        self.state = home / "settings.dat"
+        self.a = a = Access()
+        a.folder = home / "Shared"
+        a.folder.mkdir(exist_ok=True)
+        self.minutes = QSpinBox()
+        self.minutes.setRange(1, 480)
+        self.minutes.setValue(30)
+        self.minutes.setSuffix(" min")
+        obj = {}
+        if self.state.exists():
+            obj = json.loads(win32crypt.CryptUnprotectData(self.state.read_bytes(), None, None, None, 0)[1])
+            a.profiles = obj["profiles"]
+            a.apps = obj.get("apps", {})
+            a.folder = Path(obj["folder"])
+            self.minutes.setValue(obj["minutes"])
+        self.deadline = 0
+        self.prompt = None
+        self.capturing = False
+        self.router = audio.Router()
+        self.meeting = meeting.Meeting()
+        self.meeting_profile = None
+        self.transcribed.connect(self.add_line)
+        self.meeting_done.connect(self.end_meeting)
+        self.tunnel = QProcess(self)
+        self.tunnel.setProcessChannelMode(QProcess.MergedChannels)
+        self.tunnel.readyReadStandardOutput.connect(self.tunnel_output)
+        self.tunnel.finished.connect(self.tunnel_done)
+        self.tunnel.errorOccurred.connect(lambda: self.event_log.emit(self.tunnel.errorString()))
+        a.ask, a.log = self.ask, self.event_log.emit
+        a.overlay, a.record = self.notice.emit, self.recording.emit
+        self.approval.connect(self.approve)
+        self.notice.connect(self.show_notice)
+        self.recording.connect(self.record)
+        self.routed.connect(self.route_end)
+        self.logs = QPlainTextEdit()
+        self.logs.setReadOnly(True)
+        self.logs.setMaximumBlockCount(500)
+        self.event_log.connect(lambda s: self.logs.appendPlainText(time.strftime("%H:%M:%S  ") + s))
+        main = QWidget()
+        self.setCentralWidget(main)
+        v = QVBoxLayout(main)
+        v.setContentsMargins(22, 18, 22, 16)
+        v.setSpacing(12)
+        self.status = label("Starting…", "status")
+        row(v, label("MCP Manager", "title"), None, self.status, button("Setup guide", self.open_guide))
+        panel = QFrame()
+        panel.setObjectName("panel")
+        pv = QVBoxLayout(panel)
+        self.master = QCheckBox("Master access")
+        self.timer_label = label("Locked")
+        row(pv, self.master, self.timer_label, None, button("Stop all", self.stop, "stop"))
+        v.addWidget(panel)
+        self.profiles = QComboBox()
+        self.profiles.addItems(PROFILES)
+        self.enabled = QCheckBox("Enable profile")
+        self.mode_badge = label("", "status")
+        row(v, label("AI profile"), self.profiles, self.enabled, None, self.mode_badge)
+        self.tabs = QTabWidget()
+        v.addWidget(self.tabs)
+        access = self.page("Access")
+        self.full = QCheckBox("Full control   ·   All listed tools")
+        access.addWidget(self.full)
+        grid = QGridLayout()
+        self.checks = {}
+        for i, cap in enumerate(CAPS):
+            c = self.checks[cap] = QCheckBox(cap.replace("&", "&&"))
+            c.clicked.connect(self.changed)
+            grid.addWidget(c, i // 2, i % 2)
+        access.addLayout(grid)
+        access.addStretch()
+        access.addWidget(label("Change task approval in Settings. Mouse, typing and browser actions can affect other apps, even when their own tools are off."))
+        self.setup_page()
+        self.tid.setText(obj.get("tunnel_id", ""))
+        self.runtime_key.setText(obj.get("runtime_key", ""))
+        self.remember.setChecked(bool(self.runtime_key.text()))
+        self.audio_page()
+        self.meeting_page()
+        self.settings_page()
+        activity = self.page("Activity")
+        activity.addWidget(self.logs)
+        row(activity, label("Current session only • no message contents"), None, button("Clear", self.logs.clear))
+        self.guide_page()
+        if not obj:
+            self.open_guide()
+        self.footer = label("Close to tray   •   Exit from tray menu")
+        row(v, self.footer, None, label("Ctrl + Alt + F12  /  Stop"))
+        self.master.clicked.connect(self.master_changed)
+        self.profiles.currentIndexChanged.connect(self.load)
+        self.full.clicked.connect(self.changed)
+        self.enabled.clicked.connect(self.changed)
+        self.minutes.valueChanged.connect(self.save)
+        self.load()
+        self.save()
+        self.tray = QSystemTrayIcon(self.windowIcon(), self)
+        menu = QMenu(self)
+        menu.addAction("Open dashboard", self.open_window)
+        menu.addAction("Stop all", self.stop)
+        menu.addSeparator()
+        menu.addAction("Exit", self.exit_app)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self.activated)
+        self.tray.show()
+        self.server = create_server(a, port)
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+        self.hotkey = ctypes.windll.user32.RegisterHotKey(int32handle(self), 1, 0x4003, 0x7B)
+        if not self.hotkey:
+            v.itemAt(v.count()-1).layout().itemAt(2).widget().setText("Hotkey unavailable")
+        self.clock = QTimer(self)
+        self.clock.timeout.connect(self.tick)
+        self.clock.start(400)
+        self.tick()
+
+    def serve(self):
+        try:
+            self.server.run()
+        except BaseException as e:
+            self.a.log("Server could not start: " + str(e))
+
+    def page(self, title):
+        w = QWidget()
+        l = QVBoxLayout(w)
+        l.setSpacing(10)
+        self.tabs.addTab(w, title)
+        return l
+
+    def setup_page(self):
+        v = self.page("Connect")
+        self.last = label("")
+        row(v, label(URL, "status"), None, button("Copy URL", lambda: self.copy(URL)))
+        v.addWidget(self.last)
+        self.help = label("")
+        v.addWidget(self.help)
+        row(v, button("Copy STDIO config", self.config, "go"), button("Copy token", lambda: self.copy(self.profile()["token"])),
+            button("Rotate key", self.rotate))
+        v.addWidget(label("Config contains a private token. Keep it local. HTTP clients: use Authorization: Bearer <token>."))
+        self.dot = QWidget()
+        d = QVBoxLayout(self.dot)
+        d.setContentsMargins(0, 0, 0, 0)
+        d.addWidget(label("OpenAI Secure MCP Tunnel", "status"))
+        self.tid = QLineEdit()
+        self.tid.setPlaceholderText("tunnel_…  from OpenAI Platform")
+        row(d, label("Tunnel ID"), self.tid, button("Open Platform", lambda: QDesktopServices.openUrl(QUrl("https://platform.openai.com/settings/organization/tunnels"))))
+        self.runtime_key = QLineEdit()
+        self.runtime_key.setEchoMode(QLineEdit.Password)
+        self.runtime_key.setPlaceholderText("Restricted tunnel runtime API key")
+        self.remember = QCheckBox("Remember on this PC")
+        self.remember.clicked.connect(self.save)
+        row(d, label("Runtime API key"), self.runtime_key, button("API Keys", lambda: QDesktopServices.openUrl(QUrl("https://platform.openai.com/settings/organization/api-keys"))))
+        self.tid.editingFinished.connect(self.save)
+        self.runtime_key.editingFinished.connect(self.save)
+        self.tunnel_btn = button("Start tunnel", self.toggle_tunnel)
+        self.check_btn = button("Check setup", lambda: self.toggle_tunnel(True))
+        row(d, self.remember, self.check_btn, self.tunnel_btn)
+        self.tunnel_status = label("Bundled OpenAI client • Offline")
+        d.addWidget(self.tunnel_status)
+        v.addWidget(self.dot)
+        v.addStretch()
+
+    def audio_page(self):
+        v = self.page("Audio")
+        self.inputs = {}
+        for cap in ("Microphone", "System audio"):
+            c = self.inputs[cap] = QComboBox()
+            c.currentIndexChanged.connect(self.update_sources)
+            row(v, label(cap), c)
+        v.addWidget(label("Dot → WhatsApp   /   System audio above → virtual cable", "status"))
+        self.out = QComboBox()
+        v.addWidget(self.out)
+        self.duplex = QCheckBox("Also send WhatsApp playback → Dot microphone")
+        v.addWidget(self.duplex)
+        self.call_src, self.call_out = QComboBox(), QComboBox()
+        for title, c in [("Call playback", self.call_src), ("Second cable", self.call_out)]:
+            c.setEnabled(False)
+            self.duplex.toggled.connect(c.setEnabled)
+            row(v, label(title), c)
+        v.addWidget(label("Use separate Dot and WhatsApp playback devices. Select each cable’s Output as the receiving app’s microphone. All audio on each source is shared."))
+        self.route_btn = button("Start routing", self.route, "go")
+        self.refresh_btn = button("Refresh", self.refresh)
+        row(v, self.refresh_btn, button("Virtual cables", lambda: QDesktopServices.openUrl(QUrl("https://vb-audio.com/Cable/"))), button("Sound", lambda: os.startfile("ms-settings:sound")), self.route_btn)
+        self.route_info = label("Idle")
+        v.addWidget(self.route_info)
+        v.addStretch()
+        self.indicator = button("●   Audio live   /   Stop all", self.stop, "stop")
+        self.indicator.setWindowFlags(Qt.Tool | Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint)
+        self.indicator.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.indicator.move(24, 24)
+        self.refresh()
+
+    def meeting_page(self):
+        v = self.page("Meeting")
+        v.addWidget(label("Offline transcription   /   Whisper Tiny", "status"))
+        self.source_choice = QComboBox()
+        self.source_choice.addItems(["System audio", "Microphone"])
+        self.language = QComboBox()
+        for name, code in [("Auto", ""), ("English", "en"), ("Sinhala", "si"), ("Tamil", "ta"), ("Hindi", "hi")]:
+            self.language.addItem(name, code)
+        self.meet_btn = button("Start meeting", self.toggle_meeting, "go")
+        row(v, self.source_choice, self.language, self.meet_btn)
+        self.meet_info = label("Select a device in Audio. Enable its permission and Meeting notes. Results appear every ~7 seconds.")
+        v.addWidget(self.meet_info)
+        self.notes = QPlainTextEdit()
+        self.notes.setReadOnly(True)
+        self.notes.setMaximumBlockCount(2000)
+        v.addWidget(self.notes)
+        row(v, label("Sharing via MCP requires approval."), None, button("Save TXT", self.export_notes), button("Clear", self.clear_notes))
+
+    def toggle_meeting(self):
+        if self.meeting.running():
+            self.meeting.stop.set()
+            return
+        profile = self.profiles.currentText()
+        cap = self.source_choice.currentText()
+        device = self.a.sources.get(cap)
+        if not device or not all(self.a.allowed(profile, c) for c in [cap, "Meeting notes"]):
+            return QMessageBox.warning(self, "Meeting", f"Choose {cap} in Audio. Enable Master, profile, {cap} and Meeting notes.")
+        if QMessageBox.question(self, "Transcribe locally?",
+                f"{profile} • {device['name']}\nStart continuous transcription and replace previous notes? Confirm all participants consent. No audio files are saved.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        if not all(self.a.allowed(profile, c) for c in [cap, "Meeting notes"]):
+            return
+        self.clear_notes()
+        self.meeting_profile, self.meeting_cap = profile, cap
+        self.meet_info.setText(f"Live • {profile} • {device['name']} • ~7 second chunks")
+        self.meet_btn.setText("Stop meeting")
+        self.meeting.start(device, self.language.currentData(), self.transcribed.emit, self.meeting_done.emit)
+        self.a.log("Meeting started · " + profile)
+        self.tick()
+
+    def end_meeting(self, error):
+        self.meet_info.setText(error or f"Stopped • {self.meeting_profile} • last partial segment discarded")
+        self.meet_btn.setText("Start meeting")
+        self.a.log("Meeting stopped" + (" · error" if error else ""))
+
+    def add_line(self, text):
+        if not self.meeting.stop.is_set():
+            self.notes.appendPlainText(text)
+            self.a.notes = (self.meeting_profile, self.notes.toPlainText())
+
+    def clear_notes(self):
+        self.a.epoch += 1
+        self.notes.clear()
+        self.a.notes = (None, "")
+
+    def export_notes(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Save transcript", "meeting.txt", "Text files (*.txt)")
+        if path:
+            try:
+                Path(path).write_text(self.notes.toPlainText(), encoding="utf-8")
+            except OSError as e:
+                QMessageBox.warning(self, "Save", str(e))
+
+    def settings_page(self):
+        v = self.page("Settings")
+        self.approval_mode = QComboBox()
+        self.approval_mode.addItems(["Approve one by one", "Approve all"])
+        self.approval_mode.activated.connect(self.set_approval)
+        row(v, label("Task approval  /  selected profile", "status"), None, self.approval_mode)
+        v.addWidget(label("Remembered per profile. Approve all runs enabled tools without prompts while Master is on."))
+        row(v, label("Master session duration (next unlock)"), None, self.minutes)
+        self.startup = QCheckBox("Start in tray when I sign in to Windows")
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN) as k:
+                self.startup.setChecked(bool(winreg.QueryValueEx(k, "MCP Manager")[0]))
+        except OSError:
+            pass
+        self.startup.clicked.connect(self.autostart)
+        v.addWidget(self.startup)
+        v.addWidget(label("Shared text folder", "status"))
+        self.folder = label(str(self.a.folder))
+        v.addWidget(self.folder)
+        row(v, button("Choose folder", self.choose_folder), button("Open folder", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.a.folder)))), None)
+        v.addWidget(label("Additional apps available to app_open", "status"))
+        self.custom = QComboBox()
+        self.custom.addItems(self.a.apps)
+        row(v, self.custom, button("Add EXE", self.add_app), button("Remove", self.remove_app))
+        v.addWidget(label("Master and full control reset on launch. Profile keys and preferences are protected with Windows DPAPI. Stop all cancels pending approvals, routing and the managed tunnel."))
+        v.addStretch()
+
+    def set_approval(self, index):
+        p = self.profile()
+        name = self.profiles.currentText()
+        if index == 1 and not p.get("auto"):
+            answer = QMessageBox.question(self, "Approve all enabled tools?",
+                f"{name} will be able to use enabled tools without asking again whenever Master is on. "
+                "This includes future permissions and may share screen, audio and notes or control other apps. "
+                "Only continue with trusted clients and consent from everyone involved. Remember this choice?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                self.load()
+                return
+        self.a.epoch += 1
+        p["auto"] = index == 1
+        self.load()
+        self.save()
+        self.a.log(f"{name} · {self.approval_mode.currentText()}")
+
+    def guide_page(self):
+        self.guide_layout = v = self.page("Guide")
+        self.guide_tab = self.tabs.count() - 1
+        self.step_menu = QComboBox()
+        self.step_menu.addItems([f"{i}.  {step[0]}" for i, step in enumerate(STEPS, 1)])
+        self.step_count = label("", "status")
+        row(v, self.step_menu, None, self.step_count)
+        self.step_title = label("", "title")
+        self.step_body = label("")
+        self.step_body.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        v.addWidget(self.step_title)
+        v.addWidget(self.step_body)
+        v.addStretch()
+        self.website = button("", self.open_site)
+        self.destination = button("", self.open_destination)
+        row(v, self.website, self.destination, None)
+        self.previous = button("Back", lambda: self.step_menu.setCurrentIndex(self.step_menu.currentIndex()-1))
+        self.following = button("Next", self.next_step, "go")
+        row(v, self.previous, None, self.following)
+        self.step_menu.currentIndexChanged.connect(self.show_step)
+        self.show_step(0)
+
+    def open_guide(self):
+        self.tabs.setCurrentIndex(self.guide_tab)
+
+    def show_step(self, i):
+        _, title, body, tab, site, _ = STEPS[i]
+        self.step_title.setText(title)
+        self.step_body.setText(body)
+        self.step_count.setText(f"Step {i+1} of {len(STEPS)}")
+        self.website.setText(site + "  ↗")
+        self.destination.setText("Go to " + tab)
+        self.previous.setEnabled(i > 0)
+        self.following.setText("Finish" if i == len(STEPS)-1 else "Next")
+
+    def next_step(self):
+        i = self.step_menu.currentIndex() + 1
+        if i == len(STEPS):
+            self.tabs.setCurrentIndex(0)
+        else:
+            self.step_menu.setCurrentIndex(i)
+
+    def open_site(self):
+        url = STEPS[self.step_menu.currentIndex()][5]
+        if not QDesktopServices.openUrl(QUrl(url)):
+            QMessageBox.information(self, "Open this link", url)
+
+    def open_destination(self):
+        i = self.step_menu.currentIndex()
+        if 1 <= i <= 4:
+            self.profiles.setCurrentIndex(0)
+        tab = STEPS[i][3]
+        self.tabs.setCurrentIndex(next(j for j in range(self.tabs.count()) if self.tabs.tabText(j) == tab))
+        if i in (1, 2):
+            (self.tid if i == 1 else self.runtime_key).setFocus()
+
+    def autostart(self, on):
+        cmd = f'"{sys.executable}"' if FROZEN else f'"{Path(sys.executable).with_name("pythonw.exe")}" "{Path(__file__).resolve()}"'
+        try:
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN) as k:
+                if on:
+                    winreg.SetValueEx(k, "MCP Manager", 0, winreg.REG_SZ, cmd + " --tray")
+                else:
+                    winreg.DeleteValue(k, "MCP Manager")
+        except OSError as e:
+            self.startup.setChecked(not on)
+            QMessageBox.warning(self, "Startup", str(e))
+
+    def choose_folder(self):
+        path = QFileDialog.getExistingDirectory(self, "Shared folder", str(self.a.folder))
+        if path:
+            self.a.epoch += 1
+            self.a.folder = Path(path)
+            self.folder.setText(str(self.a.folder))
+            self.save()
+
+    def add_app(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Choose a trusted application", "", "Programs (*.exe)")
+        if path and Path(path).suffix.lower() == ".exe":
+            name = Path(path).stem.lower()
+            self.a.epoch += 1
+            self.a.apps[name] = path
+            self.custom.clear()
+            self.custom.addItems(self.a.apps)
+            self.custom.setCurrentText(name)
+            self.save()
+
+    def remove_app(self):
+        self.a.epoch += 1
+        self.a.apps.pop(self.custom.currentText(), None)
+        self.custom.removeItem(self.custom.currentIndex())
+        self.save()
+
+    def save(self):
+        obj = dict(profiles={k: dict(p, full=False) for k, p in self.a.profiles.items()},
+                   tunnel_id=self.tid.text().strip(), runtime_key=self.runtime_key.text().strip() if self.remember.isChecked() else "",
+                   minutes=self.minutes.value(), folder=str(self.a.folder), apps=self.a.apps)
+        data = win32crypt.CryptProtectData(json.dumps(obj).encode(), "MCP Manager", None, None, None, 0)
+        temp = self.state.with_suffix(".tmp")
+        temp.write_bytes(data)
+        temp.replace(self.state)
+
+    def profile(self):
+        return self.a.profiles[self.profiles.currentText()]
+
+    def load(self):
+        p = self.profile()
+        self.approval_mode.setCurrentIndex(int(p.get("auto") is True))
+        self.mode_badge.setText(self.approval_mode.currentText())
+        self.mode_badge.setStyleSheet("color:#ffbf78" if p.get("auto") else "")
+        self.enabled.setChecked(p["enabled"])
+        self.full.setChecked(p["full"])
+        for cap, c in self.checks.items():
+            c.setChecked(p["full"] or cap in p["caps"])
+            c.setEnabled(not p["full"])
+        name = self.profiles.currentText()
+        self.dot.setVisible(name == PROFILES[0])
+        self.help.setText({
+            PROFILES[0]: "Enter your tunnel ID and runtime key. Check setup and start, then select this tunnel in ChatGPT Plugins. Dot access depends on your workspace.",
+            "Claude": "Merge the config into Claude Desktop’s claude_desktop_config.json under Developer settings. Restart Claude.",
+            "Gemini": "Merge the config into %USERPROFILE%\\.gemini\\settings.json and restart Gemini CLI.",
+            "Cursor": "Merge the config into %USERPROFILE%\\.cursor\\mcp.json and enable pc-manager.",
+            "OpenCode": "Merge the local MCP entry into your opencode.json and restart the client.",
+        }.get(name, "Add the STDIO config in your MCP host or use the local Streamable HTTP URL and token."))
+
+    def changed(self):
+        p = self.profile()
+        self.a.epoch += 1
+        if not p["full"] and not self.full.isChecked():
+            p["caps"] = [k for k, c in self.checks.items() if c.isChecked()]
+        p.update(enabled=self.enabled.isChecked(), full=self.full.isChecked())
+        if not self.a.profiles[PROFILES[0]]["enabled"]:
+            self.tunnel.kill()
+        self.a.log(self.profiles.currentText() + " · permissions updated")
+        self.load()
+        self.save()
+
+    def master_changed(self):
+        if not self.master.isChecked():
+            self.stop()
+            return
+        self.deadline = time.monotonic() + self.minutes.value() * 60
+        self.a.master = True
+        self.a.log("Master unlocked")
+        self.tick()
+
+    def copy(self, text):
+        cb = QApplication.clipboard()
+        cb.setText(text)
+        self.footer.setText("Copied   •   Clipboard clears in 45s")
+        QTimer.singleShot(45000, lambda: cb.clear() if cb.text() == text else None)
+        QTimer.singleShot(3000, lambda: self.footer.setText("Close to tray   •   Exit from tray menu"))
+
+    def config(self):
+        env = {"PC_MANAGER_TOKEN": self.profile()["token"]}
+        if self.profiles.currentText() == "OpenCode":
+            data = {"mcp": {"pc-manager": {"type": "local", "command": [str(BRIDGE)], "environment": env}}}
+        else:
+            data = {"mcpServers": {"pc-manager": {"command": str(BRIDGE), "args": [], "env": env}}}
+        self.copy(json.dumps(data, indent=2))
+
+    def rotate(self):
+        if QMessageBox.question(self, "Replace token?", "Existing configurations for this profile will stop working.") == QMessageBox.Yes:
+            self.a.epoch += 1
+            self.profile()["token"] = secrets.token_urlsafe(32)
+            if self.profiles.currentIndex() == 0:
+                self.tunnel.kill()
+            self.save()
+            self.a.log("Key rotated · " + self.profiles.currentText())
+
+    def toggle_tunnel(self, check=False):
+        if self.tunnel.state() != QProcess.NotRunning:
+            self.tunnel.kill()
+            return
+        if not self.profile()["enabled"] or not self.runtime_key.text().strip() or not self.server.started or not self.thread.is_alive():
+            return QMessageBox.warning(self, "Tunnel", "Enable Dot, check the local server and supply a restricted runtime API key.")
+        try:
+            args = meeting.tunnel_args(self.tid.text().strip(), check)
+        except ValueError as exc:
+            return QMessageBox.warning(self, "Tunnel", str(exc))
+        self.save()
+        self.checking = check
+        self.output = b""
+        env = QProcessEnvironment()
+        for key in ("SystemRoot", "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PATH"):
+            if key in os.environ:
+                env.insert(key, os.environ[key])
+        env.insert("PC_MANAGER_AUTH", "Bearer " + self.profile()["token"])
+        env.insert("CONTROL_PLANE_API_KEY", self.runtime_key.text().strip())
+        self.tunnel.setProcessEnvironment(env)
+        self.tunnel_status.setText("Checking…" if check else "Client starting • verify via pc_status from ChatGPT")
+        self.tunnel.start(str(meeting.TUNNEL), args)
+
+    def tunnel_output(self):
+        data = bytes(self.tunnel.readAllStandardOutput())
+        if self.checking:
+            self.output = (self.output + data)[-128000:]
+        elif any(s in data.lower() for s in (b"unauthorized", b"forbidden", b"401", b"403")):
+            self.tunnel_status.setText("Access denied • check runtime key, tunnel ID and organization")
+
+    def tunnel_done(self, code, _status):
+        self.tunnel_output()
+        self.tunnel.setProcessEnvironment(QProcessEnvironment())
+        msg = "Client stopped" if not code else "Client stopped • check tunnel ID, key and network"
+        if self.checking:
+            try:
+                result = json.loads(self.output)
+                failures = result.get("failed_checks", [])
+                msg = ("Check: " + ", ".join(failures)) if failures else "Local checks passed • verify plugin in ChatGPT"
+            except ValueError:
+                msg = "Setup check stopped or failed"
+        self.output = b""
+        self.tunnel_status.setText(msg)
+        self.a.log("Tunnel · " + msg)
+
+    def refresh(self):
+        for c in [*self.inputs.values(), self.out, self.call_src, self.call_out]:
+            c.clear()
+            c.addItem("Select device…", None)
+            c.setMinimumContentsLength(26)
+            c.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        try:
+            for d in audio.devices():
+                c = self.out if d["maxOutputChannels"] else self.inputs["System audio" if d["isLoopbackDevice"] else "Microphone"]
+                c.addItem(d["name"], d)
+                if d["maxOutputChannels"]:
+                    self.call_out.addItem(d["name"], d)
+                elif d["isLoopbackDevice"]:
+                    self.call_src.addItem(d["name"], d)
+            cables = [i for i in range(1, self.out.count()) if "cable" in self.out.itemText(i).lower()]
+            self.route_info.setText(f"{len(cables)} cable playback devices detected • two independent cables needed for duplex")
+            if cables:
+                self.out.setCurrentIndex(cables[0])
+            if len(cables) > 1:
+                self.call_out.setCurrentIndex(cables[1])
+        except Exception as e:
+            self.route_info.setText(str(e))
+
+    def update_sources(self):
+        self.a.sources = {k: c.currentData() for k, c in self.inputs.items()}
+        self.a.epoch += 1
+
+    def route(self):
+        if self.router.running():
+            self.router.stop.set()
+            return
+        src, dst = self.a.sources.get("System audio"), self.out.currentData()
+        name = self.profiles.currentText()
+        if not self.a.allowed(name, "System audio") or not src or not dst:
+            return QMessageBox.warning(self, "Audio", "Enable Master, profile and System audio. Select both routing devices.")
+        pairs = [(src, dst)]
+        if self.duplex.isChecked():
+            pairs.append((self.call_src.currentData(), self.call_out.currentData()))
+        try:
+            audio.check_routes(pairs)
+        except ValueError as exc:
+            return QMessageBox.warning(self, "Audio", str(exc))
+        description = "\n".join(f"{s['name']} → {d['name']}" for s, d in pairs)
+        if QMessageBox.question(self, "Share live audio?", f"{description}\nAll sounds on these devices will be shared. Has everyone agreed?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            if not self.a.allowed(name, "System audio"):
+                return
+            self.route_profile = name
+            self.router.start(src, dst, self.routed.emit, pairs[1] if len(pairs) > 1 else None)
+            self.route_info.setText(f"Live · {name} · {description}")
+            self.route_btn.setText("Stop routing")
+            self.a.log("Live routing started")
+
+    def route_end(self, error):
+        self.route_btn.setText("Start routing")
+        self.route_info.setText(error or "Idle")
+        self.a.log("Routing stopped " + error)
+
+    def record(self, active):
+        self.capturing = active
+        self.tick()
+
+    def ask(self, name, cap, detail):
+        req = dict(done=threading.Event(), ok=False, name=name, cap=cap, detail=detail,
+                   expiry=time.monotonic() + 45, epoch=self.a.epoch)
+        self.approval.emit(req)
+        return req["done"].wait(46) and req["ok"]
+
+    def approve(self, r):
+        if r["epoch"] != self.a.epoch or time.monotonic() >= r["expiry"]:
+            r["done"].set()
+            return
+        box = QMessageBox(QMessageBox.Question, "MCP Manager • Approve once",
+                          "", QMessageBox.Yes | QMessageBox.No)
+        box.setTextFormat(Qt.PlainText)
+        box.setText(f"{r['name']}  /  {r['cap']}\n\n{r['detail'][:1200]}")
+        if len(r["detail"]) > 1200:
+            box.setDetailedText(r["detail"])
+        box.setDefaultButton(QMessageBox.No)
+        box.setWindowFlag(Qt.WindowStaysOnTopHint)
+        self.prompt = box
+        QTimer.singleShot(45000, box.reject)
+        r["ok"] = box.exec() == QMessageBox.Yes and time.monotonic() < r["expiry"]
+        self.prompt = None
+        QTimer.singleShot(180, r["done"].set)
+
+    def show_notice(self, text):
+        self.overlay = label(text, "status")
+        self.overlay.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.overlay.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.overlay.setStyleSheet("background:#192335;padding:18px;border:1px solid #55d6be")
+        self.overlay.setFixedWidth(380)
+        self.overlay.adjustSize()
+        self.overlay.move(30, 50)
+        self.overlay.show()
+        QTimer.singleShot(10000, self.overlay.close)
+
+    def tick(self):
+        up = self.thread.is_alive() and self.server.started
+        self.master.setEnabled(up)
+        left = int(self.deadline - time.monotonic())
+        if self.a.master and (left <= 0 or not up):
+            self.stop()
+        self.timer_label.setText(f"{left//60:02}:{left%60:02}" if self.a.master else "Locked")
+        live = self.router.running()
+        transcribing = self.meeting.running()
+        if transcribing and not all(self.a.allowed(self.meeting_profile, cap) for cap in [self.meeting_cap, "Meeting notes"]):
+            self.meeting.stop.set()
+        self.indicator.setVisible(bool(live or self.capturing or transcribing))
+        for c in [self.out, self.duplex, self.call_src, self.call_out]:
+            c.setEnabled(not live and (c in (self.out, self.duplex) or self.duplex.isChecked()))
+        self.refresh_btn.setEnabled(not (live or transcribing or self.capturing))
+        self.inputs["System audio"].setEnabled(not (live or transcribing))
+        for c in (self.source_choice, self.language, self.inputs["Microphone"]):
+            c.setEnabled(not transcribing)
+        for c in (self.tid, self.runtime_key, self.check_btn):
+            c.setEnabled(self.tunnel.state() == QProcess.NotRunning)
+        if live and not self.a.allowed(self.route_profile, "System audio"):
+            self.router.stop.set()
+        text = "●  Local server online" if up else ("Starting…" if self.thread.is_alive() else "Offline • check port 8765")
+        if self.capturing or live or transcribing:
+            text = "●  Transcribing" if transcribing else "●  Recording audio" if self.capturing else "●  Live routing"
+            if self.status.text() != text:
+                self.tray.showMessage("MCP Manager", text)
+        self.status.setText(text)
+        automatic = [n for n, p in self.a.profiles.items() if p["enabled"] and p.get("auto")]
+        suffix = "\nApprove all: " + ", ".join(automatic) if automatic else ""
+        self.tray.setToolTip("MCP Manager • " + text + " • " + self.timer_label.text() + suffix)
+        self.tunnel_btn.setText("Stop tunnel" if self.tunnel.state() != QProcess.NotRunning else "Start tunnel")
+        last = self.a.last.get(self.profiles.currentText())
+        self.last.setText("Last authenticated request: " + (time.strftime("%H:%M:%S", time.localtime(last)) if last else "none this session"))
+
+    def stop(self):
+        self.a.master = False
+        self.a.epoch += 1
+        self.master.setChecked(False)
+        self.router.stop.set()
+        self.meeting.stop.set()
+        if self.prompt:
+            self.prompt.reject()
+        if self.tunnel.state() != QProcess.NotRunning:
+            self.tunnel.kill()
+        for p in self.a.profiles.values():
+            p["full"] = False
+        self.load()
+        self.a.log("Stopped · master locked")
+
+    def nativeEvent(self, kind, ptr):
+        from ctypes.wintypes import MSG
+        if MSG.from_address(int(ptr)).message == 0x312:
+            self.stop()
+            return True, 0
+        return False, 0
+
+    def activated(self, reason):
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self.open_window()
+
+    def open_window(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def closeEvent(self, event):
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            event.ignore()
+            self.hide()
+            self.tray.showMessage("MCP Manager", "Running in the tray. Right-click → Exit to quit.")
+        else:
+            self.exit_app()
+
+    def exit_app(self):
+        self.stop()
+        self.server.should_exit = True
+        self.tray.hide()
+        ctypes.windll.user32.UnregisterHotKey(int32handle(self), 1)
+        self.thread.join(2)
+        if self.meeting.running():
+            self.meeting.worker.join(4)
+        self.tunnel.waitForFinished(500)
+        QApplication.quit()
+
+
+def int32handle(window):
+    return ctypes.c_void_p(int(window.winId()))
+
+
+if __name__ == "__main__":
+    if "--check-model" in sys.argv:
+        model = meeting.recognizer("")
+        meeting.decode(model, b"\x00\x04" * 16000, 16000, 1)
+        sys.exit(0)
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    app.setStyleSheet(STYLE)
+    test_instance = "--test-instance" in sys.argv
+    port = 18765 if test_instance else 8765
+    mutex = ctypes.windll.kernel32.CreateMutexW(None, False, f"Local\\PCManagerTray{port}")
+    if ctypes.windll.kernel32.GetLastError() == 183:
+        QMessageBox.information(None, "MCP Manager", "Already running. Open MCP Manager from the system tray.")
+        sys.exit()
+    w = Manager(HOME / "Test" if test_instance else HOME, port)
+    if "--tray" not in sys.argv or not QSystemTrayIcon.isSystemTrayAvailable():
+        w.show()
+    sys.exit(app.exec())

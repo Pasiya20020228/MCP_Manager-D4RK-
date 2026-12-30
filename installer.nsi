@@ -3,8 +3,7 @@ RequestExecutionLevel user
 Name "MCP Manager"
 OutFile "release\MCP-Manager-Setup-x64.exe"
 InstallDir "$LOCALAPPDATA\Programs\MCP Manager"
-SetCompressor /SOLID lzma
-SetCompressorDictSize 16
+SetCompressor /SOLID zlib
 ShowInstDetails show
 !include "MUI2.nsh"
 !define MUI_WELCOMEPAGE_TEXT "Install MCP Manager for your Windows account.$\r$\n$\r$\nExit any previous version from the system tray first. Your existing preferences will be kept. Master access starts locked."
@@ -22,7 +21,7 @@ Section
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$SMPROGRAMS\MCP Manager.lnk" "$INSTDIR\MCP-Manager.exe"
   WriteRegStr HKCU "${REGKEY}" "DisplayName" "MCP Manager"
-  WriteRegStr HKCU "${REGKEY}" "DisplayVersion" "2.1.0"
+  WriteRegStr HKCU "${REGKEY}" "DisplayVersion" "2.2.0"
   WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "$INSTDIR\MCP-Manager.exe"
   WriteRegStr HKCU "${REGKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
 SectionEnd

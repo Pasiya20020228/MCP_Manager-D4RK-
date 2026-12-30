@@ -18,8 +18,10 @@ from PySide6.QtWidgets import (
     QGridLayout, QMessageBox, QFrame, QSpinBox, QFileDialog, QLineEdit
 )
 import audio
+import integrations as ai
+from gemini_web import WebLink
 from guide import STEPS
-from server import Access, create_server, URL, CAPS, PROFILES
+from server import Access, create_server, URL, CAPS, PROFILES, displays
 
 HOME = Path(os.environ["LOCALAPPDATA"]) / "MCP Manager"
 FROZEN = getattr(sys, "frozen", False)
@@ -35,7 +37,7 @@ QLabel#muted {color:#a5b4cd}
 QLabel#status {color:#56dfc6;font-weight:600}
 QFrame#panel {background:#192335;border:1px solid #2c3b51;border-radius:12px}
 QTabWidget::pane {border:none}
-QTabBar::tab {padding:10px 12px;color:#9eacc4;border-bottom:2px solid #293648}
+QTabBar::tab {padding:10px 10px;color:#9eacc4;border-bottom:2px solid #293648}
 QTabBar::tab:selected {color:#66e6ce;border-color:#51d7bd}
 QPushButton,QComboBox,QSpinBox,QLineEdit,QPlainTextEdit {background:#202e44;padding:7px 11px;border:1px solid #344763;border-radius:7px}
 QPushButton:hover {background:#304563}
@@ -104,7 +106,7 @@ class Manager(QMainWindow):
         super().__init__()
         self.setWindowTitle("MCP Manager")
         self.setWindowIcon(icon())
-        self.resize(710, 730)
+        self.resize(770, 750)
         self.home = home
         home.mkdir(parents=True, exist_ok=True)
         self.state = home / "settings.dat"
@@ -118,10 +120,17 @@ class Manager(QMainWindow):
         obj = {}
         if self.state.exists():
             obj = json.loads(win32crypt.CryptUnprotectData(self.state.read_bytes(), None, None, None, 0)[1])
-            a.profiles = obj["profiles"]
+            a.profiles.update(obj["profiles"])
             a.apps = obj.get("apps", {})
             a.folder = Path(obj["folder"])
             self.minutes.setValue(obj["minutes"])
+        a.primary_only = {name for name, p in a.profiles.items() if not p.get("all_displays")}
+        self.web_link = None
+        self.web_client = QProcess(self)
+        self.web_client.setProcessChannelMode(QProcess.MergedChannels)
+        self.web_client.readyReadStandardOutput.connect(self.web_output)
+        self.web_client.finished.connect(self.web_finished)
+        self.web_client.errorOccurred.connect(self.web_error)
         self.deadline = 0
         self.prompt = None
         self.capturing = False
@@ -176,9 +185,16 @@ class Manager(QMainWindow):
             c.clicked.connect(self.changed)
             grid.addWidget(c, i // 2, i % 2)
         access.addLayout(grid)
+        self.scope = QComboBox()
+        self.scope.addItems(["Primary only", "All displays"])
+        self.scope.activated.connect(self.changed)
+        self.monitors = label("")
+        row(access, label("Screen & mouse scope", "status"), self.scope, self.monitors, None)
+        access.addWidget(label("Ask for monitor 1, 2, 3… or monitor 0 for one combined desktop image."))
         access.addStretch()
         access.addWidget(label("Change task approval in Settings. Mouse, typing and browser actions can affect other apps, even when their own tools are off."))
         self.setup_page()
+        self.integration_page()
         self.tid.setText(obj.get("tunnel_id", ""))
         self.runtime_key.setText(obj.get("runtime_key", ""))
         self.remember.setChecked(bool(self.runtime_key.text()))
@@ -236,13 +252,17 @@ class Manager(QMainWindow):
     def setup_page(self):
         v = self.page("Connect")
         self.last = label("")
-        row(v, label(URL, "status"), None, button("Copy URL", lambda: self.copy(URL)))
+        row(v, label(URL, "status"), None, button("AI integrations", lambda: self.tabs.setCurrentIndex(self.ai_tab)), button("Copy local URL", lambda: self.copy(URL)))
         v.addWidget(self.last)
         self.help = label("")
         v.addWidget(self.help)
-        row(v, button("Copy STDIO config", self.config, "go"), button("Copy token", lambda: self.copy(self.profile()["token"])),
+        self.local_options = QWidget()
+        local = QVBoxLayout(self.local_options)
+        local.setContentsMargins(0, 0, 0, 0)
+        row(local, button("Copy STDIO config", self.config, "go"), button("Copy token", lambda: self.copy(self.profile()["token"])),
             button("Rotate key", self.rotate))
-        v.addWidget(label("Config contains a private token. Keep it local. HTTP clients: use Authorization: Bearer <token>."))
+        local.addWidget(label("Config contains a private token. Keep it local. HTTP clients: use Authorization: Bearer <token>."))
+        v.addWidget(self.local_options)
         self.dot = QWidget()
         d = QVBoxLayout(self.dot)
         d.setContentsMargins(0, 0, 0, 0)
@@ -264,7 +284,172 @@ class Manager(QMainWindow):
         self.tunnel_status = label("Bundled OpenAI client • Offline")
         d.addWidget(self.tunnel_status)
         v.addWidget(self.dot)
+        self.web = QWidget()
+        web = QVBoxLayout(self.web)
+        web.setContentsMargins(0, 0, 0, 0)
+        self.web_btn = button("Start Gemini Web", self.toggle_web, "go")
+        row(web, self.web_btn, button("Open Gemini Apps ↗", lambda: self.external(ai.GOOGLE)),
+            button("Google guide ↗", lambda: self.external(ai.HELP)))
+        self.web_url = QLineEdit()
+        self.web_url.setReadOnly(True)
+        self.web_url.setPlaceholderText("Temporary HTTPS MCP address")
+        self.copy_url = button("Copy HTTPS URL", lambda: self.copy(self.web_url.text()))
+        self.copy_pin = button("Copy pairing code", self.copy_pairing)
+        row(web, self.web_url, self.copy_url)
+        self.web_status = label("Offline", "status")
+        row(web, self.web_status, None, self.copy_pin)
+        web.addWidget(label("In Gemini → Connected Apps → Custom apps, paste the HTTPS URL. Enter the one-time code only on the matching trycloudflare.com pairing page. Never paste the code into chat. Stop all removes this temporary link."))
+        v.addWidget(self.web)
         v.addStretch()
+
+    def external(self, url):
+        if not QDesktopServices.openUrl(QUrl(url)):
+            QMessageBox.information(self, "Open this website", url)
+
+    def integration_page(self):
+        v = self.page("Integrations")
+        self.ai_tab = self.tabs.count()-1
+        row(v, label("One-click AI integration", "title"), None, button("Scan again", self.scan_clients))
+        grid = QGridLayout()
+        self.scan_labels = {}
+        clients = [("Gemini", "Google Antigravity", ai.LOCAL["Gemini"][1]),
+                   (ai.WEB, ai.WEB, ai.HELP), (PROFILES[0], PROFILES[0], DOCS)]
+        clients += [(k, *value) for k, value in ai.LOCAL.items() if k != "Gemini"]
+        for i, (name, title, url) in enumerate(clients):
+            state = self.scan_labels[name] = label("")
+            grid.addWidget(label(title, "status"), i, 0)
+            grid.addWidget(state, i, 1)
+            text = "Auto connect" if name in ai.LOCAL else "Set up"
+            grid.addWidget(button(text, lambda n=name: self.connect_ai(n)), i, 2)
+            grid.addWidget(button("Steps", lambda n=name: self.ai_steps(n)), i, 3)
+            grid.addWidget(button("Guide ↗", lambda u=url: self.external(u)), i, 4)
+        v.addLayout(grid)
+        v.addWidget(label("Auto connect writes the user config and backs up existing settings. Restart your client, trust the entry and test pc_status. Cloud apps require account confirmation."))
+        v.addStretch()
+        self.scan_clients()
+
+    def ai_steps(self, name):
+        self.profiles.setCurrentText(name)
+        self.open_guide()
+        self.step_menu.setCurrentIndex(9 if name == ai.WEB else 1 if name == PROFILES[0] else 6)
+
+    def scan_clients(self):
+        self.scan_labels[ai.WEB].setText("Browser • HTTPS")
+        self.scan_labels[PROFILES[0]].setText("OpenAI tunnel")
+        for name, path in ai.paths().items():
+            state = self.scan_labels[name]
+            state.setToolTip(str(path))
+            result = "Folder found" if path.parent.exists() else "No config found"
+            if path.is_file():
+                try:
+                    text = path.read_text(encoding="utf-8-sig")
+                    data = ai.scan(text)[0] if text.strip() else {}
+                    expected = ai.config(name, BRIDGE, self.a.profiles[name]["token"])
+                    group = next(iter(expected))
+                    entry = data.get(group, {}).get("pc-manager")
+                    result = "Configured" if entry == expected[group]["pc-manager"] else "Update available" if entry else "Config found"
+                except (ValueError, OSError, AttributeError, RecursionError):
+                    result = "Review file"
+            state.setText(result)
+
+    def connect_ai(self, name):
+        self.profiles.setCurrentText(name)
+        if name not in ai.LOCAL:
+            self.tabs.setCurrentIndex(1)
+            return
+        path = ai.paths()[name]
+        answer = QMessageBox.question(self, "Connect " + ai.LOCAL[name][0],
+            f"Add or update pc-manager here?\n{path}\n\nThis saves the profile token in the client's local config. "
+            "Existing files get a .bak copy alongside them. This also enables this profile with its saved permissions. "
+            "If Master is on, access becomes active immediately. Restart the client after setup.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        try:
+            if not BRIDGE.is_file():
+                raise ValueError("MCP-Bridge.exe is missing. Restore the full app folder.")
+            result = ai.install(path, ai.config(name, BRIDGE, self.profile()["token"]))
+        except (OSError, ValueError, TypeError, RecursionError) as e:
+            return QMessageBox.warning(self, "Setup stopped", f"{path}\n{e}")
+        self.enabled.setChecked(True)
+        self.changed()
+        self.scan_clients()
+        self.a.log(f"{name} · local configuration saved")
+        QMessageBox.information(self, "Configuration ready", f"{result}\n\nProfile enabled. Restart the client and ask it to call pc_status. Master can stay locked for this test.")
+
+    def toggle_web(self):
+        if self.web_link:
+            self.stop_web()
+            return
+        if not self.a.profiles[ai.WEB]["enabled"] or not self.server.started or not self.thread.is_alive():
+            return QMessageBox.warning(self, "Gemini Web", "Enable the Gemini Web profile and verify the local server is online.")
+        if QMessageBox.question(self, "Open temporary Gemini Web link?",
+                "Start an internet-facing OAuth endpoint via Cloudflare Quick Tunnel for testing? "
+                "Google and Cloudflare handle traffic. Only pair your own account. The temporary URL changes on restart. "
+                "Pair within 10 minutes. Stop all closes access.", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            self.web_link = WebLink()
+        except OSError as e:
+            return QMessageBox.warning(self, "Gemini Web", str(e))
+        self.web_status.setText("Requesting HTTPS address…")
+        self.web_started = time.monotonic()
+        self.web_client.setWorkingDirectory(str(self.home))
+        self.web_client.setProcessEnvironment(self.client_env())
+        self.web_client.start(str(meeting.TUNNEL.with_name("cloudflared.exe")),
+            ["tunnel", "--no-autoupdate", "--protocol", "http2", "--url", f"http://127.0.0.1:{self.web_link.port}"])
+        self.a.log("Gemini Web · temporary tunnel requested")
+
+    def web_output(self):
+        text = bytes(self.web_client.readAllStandardOutput()).decode("utf-8", "replace")
+        if self.web_link:
+            self.web_link.start(text, self.a)
+
+    def copy_pairing(self):
+        if self.web_link and self.web_link.gateway and self.web_link.gateway.pin:
+            self.copy(self.web_link.gateway.pin)
+
+    def web_error(self, error):
+        if error == QProcess.FailedToStart:
+            self.stop_web()
+            self.web_status.setText("Cannot start cloudflared. Check installation.")
+
+    def web_finished(self):
+        if self.web_link:
+            self.stop_web()
+            self.web_status.setText("Tunnel ended. Check network and Cloudflare availability.")
+
+    def stop_web(self):
+        if self.web_link:
+            self.a.epoch += 1
+            self.web_link.close()
+            self.web_link = None
+            self.web_url.clear()
+            self.web_status.setText("Offline")
+            self.a.log("Gemini Web · link stopped")
+        if self.web_client.state() != QProcess.NotRunning:
+            self.web_client.kill()
+
+    def web_tick(self):
+        link = self.web_link
+        gateway = link.gateway if link else None
+        self.web_btn.setText("Stop Gemini Web" if link else "Start Gemini Web")
+        self.web_btn.setEnabled(bool(link) or self.web_client.state() == QProcess.NotRunning)
+        ready = bool(gateway and link.server.started)
+        self.copy_url.setEnabled(ready)
+        self.copy_pin.setEnabled(bool(ready and gateway.pin))
+        if ready:
+            if self.web_url.text() != gateway.resource:
+                self.web_url.setText(gateway.resource)
+            if gateway.pin:
+                self.web_status.setText(f"Pair within {max(0, int(gateway.pair_until-time.time()))} s")
+            else:
+                self.web_status.setText("Paired • test pc_status in Gemini" if gateway.bearer else "Completing sign-in…")
+        if link and ((not ready and time.monotonic()-self.web_started > 60) or
+                     (gateway and (time.time() >= gateway.session_until or
+                                   (not gateway.bearer and time.time() >= gateway.pair_until)))):
+            self.stop_web()
+            self.web_status.setText("Link expired or timed out. Start again.")
 
     def audio_page(self):
         v = self.page("Audio")
@@ -312,7 +497,7 @@ class Manager(QMainWindow):
         self.notes.setReadOnly(True)
         self.notes.setMaximumBlockCount(2000)
         v.addWidget(self.notes)
-        row(v, label("Sharing via MCP requires approval."), None, button("Save TXT", self.export_notes), button("Clear", self.clear_notes))
+        row(v, label("Sharing follows profile approval settings."), None, button("Save TXT", self.export_notes), button("Clear", self.clear_notes))
 
     def toggle_meeting(self):
         if self.meeting.running():
@@ -456,6 +641,8 @@ class Manager(QMainWindow):
         i = self.step_menu.currentIndex()
         if 1 <= i <= 4:
             self.profiles.setCurrentIndex(0)
+        if i == 9:
+            self.profiles.setCurrentText(ai.WEB)
         tab = STEPS[i][3]
         self.tabs.setCurrentIndex(next(j for j in range(self.tabs.count()) if self.tabs.tabText(j) == tab))
         if i in (1, 2):
@@ -516,16 +703,22 @@ class Manager(QMainWindow):
         self.mode_badge.setText(self.approval_mode.currentText())
         self.mode_badge.setStyleSheet("color:#ffbf78" if p.get("auto") else "")
         self.enabled.setChecked(p["enabled"])
+        self.scope.setCurrentIndex(int(bool(p.get("all_displays"))))
+        self.monitors.setText(f"{len(displays())} displays detected")
         self.full.setChecked(p["full"])
         for cap, c in self.checks.items():
             c.setChecked(p["full"] or cap in p["caps"])
             c.setEnabled(not p["full"])
         name = self.profiles.currentText()
         self.dot.setVisible(name == PROFILES[0])
+        self.web.setVisible(name == ai.WEB)
+        self.local_options.setVisible(name != ai.WEB)
         self.help.setText({
             PROFILES[0]: "Enter your tunnel ID and runtime key. Check setup and start, then select this tunnel in ChatGPT Plugins. Dot access depends on your workspace.",
             "Claude": "Merge the config into Claude Desktop’s claude_desktop_config.json under Developer settings. Restart Claude.",
-            "Gemini": "Merge the config into %USERPROFILE%\\.gemini\\settings.json and restart Gemini CLI.",
+            "Gemini": "Google Antigravity: use Integrations → Auto connect, or merge into %USERPROFILE%\\.gemini\\config\\mcp_config.json and restart.",
+            ai.WEB: "Enable this profile, then start a temporary Cloudflare link. Use the HTTPS address below in Gemini Web. Localhost works only on your PC.",
+            "VS Code": "Use Integrations → Auto connect or merge into %APPDATA%\\Code\\User\\mcp.json. Trust pc-manager in VS Code.",
             "Cursor": "Merge the config into %USERPROFILE%\\.cursor\\mcp.json and enable pc-manager.",
             "OpenCode": "Merge the local MCP entry into your opencode.json and restart the client.",
         }.get(name, "Add the STDIO config in your MCP host or use the local Streamable HTTP URL and token."))
@@ -535,7 +728,14 @@ class Manager(QMainWindow):
         self.a.epoch += 1
         if not p["full"] and not self.full.isChecked():
             p["caps"] = [k for k, c in self.checks.items() if c.isChecked()]
-        p.update(enabled=self.enabled.isChecked(), full=self.full.isChecked())
+        p.update(enabled=self.enabled.isChecked(), full=self.full.isChecked(), all_displays=bool(self.scope.currentIndex()))
+        name = self.profiles.currentText()
+        if p["all_displays"]:
+            self.a.primary_only.discard(name)
+        else:
+            self.a.primary_only.add(name)
+        if not self.a.profiles[ai.WEB]["enabled"]:
+            self.stop_web()
         if not self.a.profiles[PROFILES[0]]["enabled"]:
             self.tunnel.kill()
         self.a.log(self.profiles.currentText() + " · permissions updated")
@@ -559,11 +759,7 @@ class Manager(QMainWindow):
         QTimer.singleShot(3000, lambda: self.footer.setText("Close to tray   •   Exit from tray menu"))
 
     def config(self):
-        env = {"PC_MANAGER_TOKEN": self.profile()["token"]}
-        if self.profiles.currentText() == "OpenCode":
-            data = {"mcp": {"pc-manager": {"type": "local", "command": [str(BRIDGE)], "environment": env}}}
-        else:
-            data = {"mcpServers": {"pc-manager": {"command": str(BRIDGE), "args": [], "env": env}}}
+        data = ai.config(self.profiles.currentText(), BRIDGE, self.profile()["token"])
         self.copy(json.dumps(data, indent=2))
 
     def rotate(self):
@@ -588,15 +784,20 @@ class Manager(QMainWindow):
         self.save()
         self.checking = check
         self.output = b""
-        env = QProcessEnvironment()
-        for key in ("SystemRoot", "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PATH"):
-            if key in os.environ:
-                env.insert(key, os.environ[key])
+        env = self.client_env()
         env.insert("PC_MANAGER_AUTH", "Bearer " + self.profile()["token"])
         env.insert("CONTROL_PLANE_API_KEY", self.runtime_key.text().strip())
         self.tunnel.setProcessEnvironment(env)
         self.tunnel_status.setText("Checking…" if check else "Client starting • verify via pc_status from ChatGPT")
         self.tunnel.start(str(meeting.TUNNEL), args)
+
+    @staticmethod
+    def client_env():
+        env = QProcessEnvironment()
+        for key in ("SystemRoot", "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PATH"):
+            if key in os.environ:
+                env.insert(key, os.environ[key])
+        return env
 
     def tunnel_output(self):
         data = bytes(self.tunnel.readAllStandardOutput())
@@ -717,6 +918,7 @@ class Manager(QMainWindow):
         QTimer.singleShot(10000, self.overlay.close)
 
     def tick(self):
+        self.web_tick()
         up = self.thread.is_alive() and self.server.started
         self.master.setEnabled(up)
         left = int(self.deadline - time.monotonic())
@@ -753,6 +955,7 @@ class Manager(QMainWindow):
 
     def stop(self):
         self.a.master = False
+        self.stop_web()
         self.a.epoch += 1
         self.master.setChecked(False)
         self.router.stop.set()
@@ -799,6 +1002,7 @@ class Manager(QMainWindow):
         if self.meeting.running():
             self.meeting.worker.join(4)
         self.tunnel.waitForFinished(500)
+        self.web_client.waitForFinished(500)
         QApplication.quit()
 
 

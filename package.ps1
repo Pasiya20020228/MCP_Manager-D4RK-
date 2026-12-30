@@ -6,7 +6,7 @@ function Invoke-Step($exe, $params) {
 }
 Invoke-Step python @('assets.py')
 Invoke-Step pyinstaller @('--noconfirm','MCP-Bridge.spec')
-Invoke-Step python @('-m','unittest','test_manager','test_extensions')
+Invoke-Step python @('-m','unittest','test_manager','test_extensions','test_integrations')
 Invoke-Step pyinstaller @('--noconfirm','--distpath','release','MCP-Manager.spec')
 Invoke-Step python @('smoke.py')
 Invoke-Step python @('bundle.py')

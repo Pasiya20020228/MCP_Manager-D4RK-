@@ -53,6 +53,7 @@ class TestManager(unittest.TestCase):
                     w.destination.click()
                     self.assertEqual(w.tabs.tabText(w.tabs.currentIndex()), step[3])
                     w.open_guide()
+            w.profiles.setCurrentIndex(0)
             w.close()
             app.processEvents()
             self.assertFalse(w.isVisible())

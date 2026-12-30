@@ -4,7 +4,7 @@ STEPS = [
     ("Choose a connection", "Start with a locked desktop",
      "Select an AI profile at the top, then tick Enable profile. Leave Master access locked for now. "
      "The server should say Local server online.\n\n"
-     "For ChatGPT or Dot, continue to step 2. For a desktop MCP client such as Claude, Gemini CLI or Cursor, jump to step 7.",
+     "For ChatGPT or Dot, continue to step 2. For Google Antigravity, Claude, VS Code, OpenCode or Cursor jump to step 7. For gemini.google.com jump to step 10.",
      "Access", "OpenAI tunnel guide", "https://developers.openai.com/api/docs/guides/secure-mcp-tunnels/"),
     ("Create a tunnel", "Link your ChatGPT workspace",
      "Open Platform Tunnels and sign in with the account you use for ChatGPT. Select the right organization. "
@@ -39,11 +39,12 @@ STEPS = [
      "Approve the request. Use Settings to choose approvals for future calls. Press Stop all when done.",
      "Access", "Dot app permissions", "https://developers.openai.com/codex/dots/computers-and-apps"),
     ("Local clients", "Connect directly on this PC",
-     "Select your client profile and enable it. On Connect, use Copy STDIO config. Merge the entry into your client’s settings at the path shown there. "
-     "Keep the config private and restart your client. Moving the app requires updating the bridge path.\n\n"
+     "Open Integrations. Use Auto connect next to the client, check the destination and confirm. Existing files are backed up. "
+     "Enable profile and restart the client. Accept its MCP trust prompt. For Google Antigravity choose Gemini as your model. "
+     "Keep configs and backups private. Run setup again after moving the app or rotating a key.\n\n"
      "For native HTTP clients use Copy URL and Authorization: Bearer <token> with Copy token. "
      "Keep the endpoint local. Skip tunnel setup. Try step 6.",
-     "Connect", "Full README", "https://github.com/Pasiya20020228/MCP_Manager-D4RK-#readme"),
+     "Integrations", "Full README", "https://github.com/Pasiya20020228/MCP_Manager-D4RK-#readme"),
     ("Approvals & safety", "Choose which actions can run",
      "Settings → Task approval applies to the selected profile and is remembered. Approve one by one asks before each action. "
      "Approve all lets enabled tools run without prompts while Master is unlocked, including audio and screen sharing if enabled. "
@@ -56,4 +57,15 @@ STEPS = [
      "For local notes, select a source in Audio. Enable that permission and Meeting notes. Open Meeting, choose a language and start. "
      "Save TXT before closing. Check the README for two-way routing examples.",
      "Audio", "VB-Audio cables", "https://vb-audio.com/Cable/VirtualCables.htm"),
+    ("Gemini Web", "Add a custom app at gemini.google.com",
+     "Select Gemini Web → Enable profile. On Connect, start Gemini Web. Copy HTTPS URL and open Gemini Apps → Custom apps → Add. "
+     "Google may require an eligible account and History on.\n\n"
+     "Paste the URL, then start linking. Verify the pairing page matches your temporary hostname. Paste Copy pairing code there within 10 minutes. "
+     "Select the app with @ in Gemini and try pc_status. Start a new link and add its new URL after a restart.",
+     "Connect", "Open Gemini Apps", "https://gemini.google.com/apps"),
+    ("Multiple displays", "Share one screen or all displays",
+     "Select an AI profile and allow Screen. Under Screen & mouse scope choose All displays. This also allows clicks on other monitors if Mouse & keyboard is enabled. "
+     "Read pc_status for display IDs and coordinates. Try “Call screen_capture with monitor 2” or “Capture monitor 0 for the full desktop.”\n\n"
+     "Primary only restricts captures and clicks to display 1. Keep private content off shared displays.",
+     "Access", "Full README", "https://github.com/Pasiya20020228/MCP_Manager-D4RK-#readme"),
 ]

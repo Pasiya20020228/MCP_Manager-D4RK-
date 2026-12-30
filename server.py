@@ -26,7 +26,7 @@ import audio
 
 CAPS = ["Browser", "WhatsApp", "Screen", "Mouse & keyboard", "Applications",
         "Files", "Windows settings", "Microphone", "System audio", "Voice", "Overlay", "Meeting notes"]
-PROFILES = ["ChatGPT / Dot", "Claude", "Gemini", "OpenCode", "Cursor", "Custom"]
+PROFILES = ["ChatGPT / Dot", "Claude", "Gemini", "OpenCode", "Cursor", "Custom", "Gemini Web", "VS Code"]
 URL = "http://127.0.0.1:8765/mcp"
 
 
@@ -41,6 +41,7 @@ class Access:
         self.sources = {}
         self.apps = {}
         self.notes = (None, "")
+        self.primary_only = set(PROFILES)
 
     def identify(self, header):
         for name, p in self.profiles.items():
@@ -91,7 +92,21 @@ def external_window(hwnd):
     return hwnd
 
 
-def create_server(access, port=8765):
+def displays():
+    screens = []
+    for handle, _, _ in win32api.EnumDisplayMonitors():
+        info = win32api.GetMonitorInfo(handle)
+        screens.append((not bool(info["Flags"] & 1), info["Device"], info["Monitor"]))
+    return [dict(id=i, primary=not secondary, device=device, left=l, top=t, width=r-l, height=b-t)
+            for i, (secondary, device, (l, t, r, b)) in enumerate(sorted(screens), 1)]
+
+
+def bounds(items):
+    return (min(d["left"] for d in items), min(d["top"] for d in items),
+            max(d["left"] + d["width"] for d in items), max(d["top"] + d["height"] for d in items))
+
+
+def create_server(access, port=8765, gateway=None):
     m = FastMCP("MCP Manager", stateless_http=True, json_response=True, port=port,
                 log_level="ERROR", max_request_body_size=262144)
 
@@ -100,6 +115,8 @@ def create_server(access, port=8765):
         """Check this profile's available permissions."""
         name = access.identify(ctx.request_context.request.headers["authorization"].encode())
         return dict(profile=name, master=access.master,
+                    displays=(displays()[:1] if name in access.primary_only else displays())
+                    if access.allowed(name, "Screen") else [],
                     available=[cap for cap in CAPS if access.allowed(name, cap)],
                     custom_apps=list(access.apps) if access.allowed(name, "Applications") else [])
 
@@ -120,19 +137,32 @@ def create_server(access, port=8765):
                            lambda _: str(webbrowser.open(f"https://wa.me/{number}?text={quote(message)}")))
 
     @m.tool()
-    def screen_capture(ctx: Context) -> Image:
-        """Share the primary screen as a JPEG."""
+    def screen_capture(ctx: Context, monitor: int = 1) -> Image:
+        """Capture JPEG: 1 primary, 2+ other displays by pc_status ID, 0 combined desktop if allowed."""
+        name = access.identify(ctx.request_context.request.headers["authorization"].encode())
+        items = displays()
+        if monitor < 0 or monitor > len(items) or (monitor != 1 and name in access.primary_only):
+            raise ValueError("Display unavailable. Review pc_status and the profile's screen scope.")
+        selected = items if not monitor else [items[monitor-1]]
+        box = bounds(selected)
         def capture(_):
+            if items != displays():
+                raise ValueError("Display layout changed. Retry.")
             data = io.BytesIO()
-            ImageGrab.grab().convert("RGB").save(data, "JPEG", quality=75)
+            ImageGrab.grab(bbox=box, all_screens=True).convert("RGB").save(data, "JPEG", quality=75)
             return Image(data=data.getvalue(), format="jpeg")
-        return access.call(ctx, "Screen", "Send the entire primary display", capture)
+        detail = f"Send display {monitor}" if monitor else f"Send ALL {len(items)} displays"
+        return access.call(ctx, "Screen", detail, capture)
 
     @m.tool()
     def mouse_click(x: int, y: int, ctx: Context) -> str:
-        """Left-click primary screen pixel coordinates."""
-        if not (0 <= x < win32api.GetSystemMetrics(0) and 0 <= y < win32api.GetSystemMetrics(1)):
-            raise ValueError("Outside primary screen")
+        """Left-click absolute Windows pixels. Add display left/top from pc_status to local coordinates."""
+        name = access.identify(ctx.request_context.request.headers["authorization"].encode())
+        items = displays()
+        if name in access.primary_only:
+            items = items[:1]
+        if not any(d["left"] <= x < d["left"]+d["width"] and d["top"] <= y < d["top"]+d["height"] for d in items):
+            raise ValueError("Outside allowed displays")
         hwnd = external_window(win32gui.WindowFromPoint((x, y)))
 
         def click(_):
@@ -285,5 +315,6 @@ def create_server(access, port=8765):
             access.last[name] = time.time()
         await app(scope, receive, send)
 
-    return uvicorn.Server(uvicorn.Config(authenticated, host="127.0.0.1", port=port,
+    target = gateway.wrap(authenticated) if gateway else authenticated
+    return uvicorn.Server(uvicorn.Config(target, host="127.0.0.1", port=port,
                           log_config=None, access_log=False, ws="none", timeout_graceful_shutdown=2))

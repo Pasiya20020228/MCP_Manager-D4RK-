@@ -9,12 +9,22 @@ Give an MCP client access to selected Windows tools from a system-tray app. Choo
 1. Use Windows 10/11 x64. You don't need Python, admin access or an API key for local MCP clients.
 2. Upgrading? Right-click the **MCP Manager tray icon → Exit** first. Closing the dashboard leaves it running.
 3. Run the per-user installer and open **MCP Manager** from Start. Alternatively, extract the ZIP and run `MCP-Manager\MCP-Manager.exe`. Keep `_internal` alongside it. The release is unsigned. Compare `Get-FileHash .\MCP-Manager-Setup-x64.exe` with the published SHA-256 before running.
-4. Confirm **Local server online**. Click **Setup guide** for nine steps, built-in website buttons and shortcuts to the matching screens. Return to Guide to continue where you left off.
-5. Choose [ChatGPT / Dot](#chatgpt--dot) for a cloud tunnel or [local clients](#first-connection) for STDIO or HTTP. Configure [task approval](#task-approval) before unlocking.
+4. Confirm **Local server online**. Click **Setup guide** for eleven steps with website buttons and shortcuts. Return to Guide to continue where you left off.
+5. Open **Integrations**. Choose [Antigravity or another desktop client](#one-click-desktop-setup), [Gemini Web](#gemini-web) or [ChatGPT / Dot](#chatgpt--dot). Review [task approval](#task-approval) before unlocking.
 
 **සිංහල:** පරණ app එක tray එකෙන් Exit කරලා අලුත් EXE එක install කරන්න. **Setup guide** එකේ පියවර අනුව Tunnel ID සහ Runtime API key ලබාගන්න. මුලින් Overlay permission එකෙන් test කරන්න. **Settings → Task approval** එකෙන් එක් එක් AI එකට වෙනම approval ක්‍රමයක් තෝරන්න. **Approve all** දුන්නොත් Master ON වෙලා තියෙන වෙලාවට enable කළ tools නැවත අහන්නේ නැතුව ක්‍රියාත්මක වෙනවා.
 
-## First connection
+**Gemini:** Antigravity එකට **Integrations → Google Antigravity → Auto connect** තෝරන්න. `gemini.google.com` සඳහා **Gemini Web → Set up** තෝරන්න. **Steps** වලින් app එකේ උපදෙස් බලන්න. **Guide ↗** එකෙන් provider ගේ website එකට යන්න. Screen දෙකක් හෝ වැඩි ගණනක් share කරන්න **Access → Screen → All displays** තෝරන්න.
+
+## One-click desktop setup
+
+1. Close your client so it cannot overwrite settings. Keep Manager open with Master locked.
+2. In **Integrations**, click **Scan again** to check standard Windows config locations. File detection alone cannot confirm a running client. **Steps** opens the in-app instructions. **Guide ↗** opens the provider documentation.
+3. Choose **Auto connect** beside Google Antigravity, Claude Desktop, Cursor, OpenCode or VS Code. Confirm the destination. The app creates the `pc-manager` entry and enables its profile. Antigravity uses the existing **Gemini** profile. **Gemini Web** has independent permissions.
+4. Existing JSON/JSONC files get a timestamped `.bak` before changes. Unrelated entries and comments are kept. Protect these files and backups: they can contain tokens. To roll back, close the client, restore its backup and disable the profile. If there was no previous file, remove only `pc-manager`.
+5. Restart your client and accept its MCP trust prompt. Select a Gemini model in Antigravity. Ask **“Call pc_status from pc-manager.”** Enable Overlay and unlock Master for a test. Run Auto connect again after moving the app or rotating its token.
+
+## Manual desktop setup
 
 1. Select an AI profile. Check **Enable profile**. Start with only **Overlay** allowed.
 2. In **Connect**, copy the STDIO config. Merge its entry with existing settings on the same PC. Keep the app in its final folder because the bridge path is absolute. Restart the client.
@@ -27,12 +37,25 @@ Each profile is a separate bearer credential. A token gives its holder that prof
 | Local client | Where to merge **Copy STDIO config** |
 | --- | --- |
 | Claude Desktop | Settings → Developer → Edit Config (`claude_desktop_config.json`) |
-| Gemini CLI | `%USERPROFILE%\.gemini\settings.json` |
+| Google Antigravity (Gemini profile) | `%USERPROFILE%\.gemini\config\mcp_config.json` |
 | Cursor | `%USERPROFILE%\.cursor\mcp.json` |
-| OpenCode | `opencode.json` under `mcp`; select the OpenCode profile before copying |
+| OpenCode | `%USERPROFILE%\.config\opencode\opencode.json` or `opencode.jsonc` under `mcp`; respects `XDG_CONFIG_HOME` |
+| VS Code | `%APPDATA%\Code\User\mcp.json` under `servers` |
 | Custom | Your host’s `mcpServers` configuration, or Streamable HTTP with bearer authentication |
 
 If you switch from portable to installed or move the folder, recopy the bridge config. Never forward port 8765 or paste the local token into a chat.
+
+## Gemini Web
+
+**Experimental, for temporary testing.** Gemini requires a public HTTPS endpoint. Manager starts a separate OAuth endpoint through Cloudflare Quick Tunnel only when you confirm. Google and Cloudflare handle this traffic. Review [Google's requirements](https://support.google.com/gemini/answer/17209137?hl=en) and [Quick Tunnel limits](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/). No OpenAI tunnel or API key is needed.
+
+1. Choose **Integrations → Gemini Web → Set up**. Enable the profile. Keep Master locked. Click **Start Gemini Web** and confirm. Wait for the `https://…trycloudflare.com/mcp` address.
+2. Click **Copy HTTPS URL → Open Gemini Apps** or visit [Gemini Connected Apps](https://gemini.google.com/apps) on a computer. In **Custom apps → Add a custom app**, paste the URL and start linking. If unavailable, check Google account eligibility and History settings.
+3. Check that the browser pairing page has **the exact same HTTPS hostname** as Manager. Only proceed for a connection you initiated in your own account. Click **Copy pairing code** and paste into that page within 10 minutes. Never paste this code into chat. No Google password, local token or API key belongs on the pairing page.
+4. In Gemini type `@`, select the custom app and ask for `pc_status`. Check for the **Gemini Web** profile. Enable only Overlay, unlock Master and test `show_overlay`.
+5. **Stop Gemini Web**, disabling the profile, Stop all, session expiry or exiting closes the link. Maximum link lifetime is eight hours. Remove stale apps from Google. Each restart produces a new URL and requires relinking. OAuth uses dynamic registration, PKCE and in-memory credentials. The local bearer token stays on the PC.
+
+For timeouts, check Cloudflare availability, network restrictions and existing cloudflared configuration. Some Google accounts or policies may reject temporary endpoints. Antigravity works locally without a public URL.
 
 ## ChatGPT / Dot
 
@@ -73,14 +96,27 @@ Select an **AI profile → Settings → Task approval**. The choice persists per
 | --- | --- |
 | Authenticated profile | `pc_status` reports effective permissions |
 | Browser / WhatsApp | `browser_open` opens HTTPS; `whatsapp_draft` opens an international-number draft for manual sending |
-| Screen | `screen_capture` shares the primary display as JPEG |
-| Mouse & keyboard | `mouse_click` uses primary display coordinates; `type_text` posts a single line to the focused external control. Some apps ignore WM_CHAR |
+| Screen | `screen_capture` shares a selected monitor or combined desktop as JPEG |
+| Mouse & keyboard | `mouse_click` uses absolute Windows coordinates; `type_text` posts a single line to the focused external control. Some apps ignore WM_CHAR |
 | Applications | `app_open` launches Notepad, Calculator, Paint, Explorer or a trusted EXE added in Settings. `app_close` requests a graceful close by exact window title |
 | Files | `text_file` reads or creates `.txt`/`.md` in **Settings → Shared text folder**. No overwrite |
 | Windows settings | `windows_settings` opens sound, display, Bluetooth or privacy |
 | Overlay / Voice | `show_overlay` displays a message for 10 seconds; `speak` uses the default Windows voice |
 | Microphone / System audio | `audio_sample` shares a short WAV from the selected source |
 | Meeting notes | `meeting_transcript` shares recent notes with the owning profile |
+
+## Multiple monitors
+
+Select the profile, allow **Screen** and choose **Screen & mouse scope → All displays**. Existing profiles start with **Primary only**. Full control respects this separate scope. Unlock Master and try:
+
+| Ask the AI | Result |
+| --- | --- |
+| `Call pc_status and list displays` | IDs, sizes and Windows left/top positions |
+| `Call screen_capture with monitor 1` | Primary display (default) |
+| `Call screen_capture with monitor 2` | Second display. Use 3, 4 etc. for more |
+| `Call screen_capture with monitor 0` | Combined desktop, including gaps |
+
+IDs can differ from Windows labels. Recheck `pc_status` after changes. For a click, add the monitor’s left/top to the pixel position within its image. For a combined image, use the smallest left and top across displays. Coordinates may be negative. Enable **Mouse & keyboard** separately. Scope limits clicks and capture. Keyboard input follows focus. For large desktops, request individual screens to stay within client limits.
 
 ## Audio
 
@@ -122,6 +158,6 @@ uv pip install -r requirements.txt
 .\package.ps1
 ```
 
-Artifacts appear in `release\`. For development after the build, run `.\.venv\Scripts\python manager.py`. Run `.\.venv\Scripts\python -m unittest test_manager test_extensions` to repeat the local tests. Live cloud access and call routing require the relevant accounts and devices.
+Artifacts appear in `release\`. For development after the build, run `.\.venv\Scripts\python manager.py`. Run `.\.venv\Scripts\python -m unittest test_manager test_extensions test_integrations` to repeat the local tests. Live cloud access and call routing require the relevant accounts and devices.
 
 Third-party software includes [PySide6 / Qt](https://code.qt.io/cgit/pyside/pyside-setup.git/), [OpenAI tunnel-client](https://github.com/openai/tunnel-client), [Whisper](https://github.com/openai/whisper) and [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx). See `Notices` and `_internal` in the distribution for license information.
